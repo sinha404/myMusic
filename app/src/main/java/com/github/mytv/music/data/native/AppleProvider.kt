@@ -136,6 +136,7 @@ class AppleProvider : BaseNativeProvider(APPLE_INFO) {
      * `SourceResolver` 会合进 `Song.extra`，最终由 `MusicViewModel.mediaItem()`
      * 拼成 `MediaItem.DrmConfiguration`。
      */
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     override suspend fun playableStream(cookie: String, song: Song, workDir: File, quality: AudioQuality): PlayableStream {
         if (quality != AudioQuality.Auto && quality != AudioQuality.Preview) {
             throw IllegalArgumentException("apple full-quality streams require DRM support; only preview is available")
@@ -143,6 +144,10 @@ class AppleProvider : BaseNativeProvider(APPLE_INFO) {
         // 明确要试听片段就不再拉整曲清单；自动档保持整曲优先、失败退回试听
         if (quality == AudioQuality.Preview) {
             return applePreviewStream(applePreviewUrl(cookie, song))
+        }
+        // 已登录要走 Widevine 整曲时，边拉 HLS 清单边异步预热授权主机连接，把冷握手藏在取流阶段
+        if (mediaUserToken(cookie).isNotBlank()) {
+            AppleWidevineDrmCallback.warmUpConnection()
         }
         // 官方客户端（MusicKit v3 prepareCatalogSong）走 /v1/play/assets 拿清单，和目录里
         // enhancedHls 指向的**不是同一份资产**：后者有一类只带 FairPlay 密钥（安卓放不了），
