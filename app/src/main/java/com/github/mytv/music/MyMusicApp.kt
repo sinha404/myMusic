@@ -38,6 +38,7 @@ import com.github.mytv.music.data.sync.SyncCoordinator
 import com.github.mytv.music.data.update.UpdateRepository
 import com.github.mytv.music.playback.AdjustableLruEvictor
 import com.github.mytv.music.playback.AppleSession
+import com.github.mytv.music.playback.AppleCdnFactory
 import com.github.mytv.music.playback.BilibiliCdnFactory
 import com.github.mytv.music.playback.playbackDefaultDataSourceFactory
 import com.github.mytv.music.playback.EqualizerController
@@ -72,17 +73,19 @@ class MyMusicApp : Application(), ViewModelStoreOwner, Configuration.Provider {
     /** 切歌过渡的离线分析缓存；播放侧在主线程上同步读 [AutomixAnalysisStore.cached]。 */
     lateinit var automixStore: com.github.mytv.music.playback.AutomixAnalysisStore
     /**
-     * 取音频字节用的数据源，播放和下载共用：跨协议重定向、B 站防盗链、MHub 免证书、
-     * WebDAV/Subsonic 认证。下载少了任何一层，同一个 CDN 地址就会 403。
+     * 取音频字节用的数据源，播放和下载共用：跨协议重定向、B 站防盗链、Apple CDN 连接复用、
+     * MHub 免证书、WebDAV/Subsonic 认证。下载少了任何一层，同一个 CDN 地址就会 403。
      */
     val streamDataSourceFactory: DataSource.Factory by lazy {
         BilibiliCdnFactory(
-            fallback = MHubTls.RoutingFactory(
-                fallback = SubsonicRoutingDataSourceFactory(
-                    clients = { subsonic.routingClients() },
-                    fallback = cloud.routing(playbackDefaultDataSourceFactory(this)),
+            fallback = AppleCdnFactory(
+                fallback = MHubTls.RoutingFactory(
+                    fallback = SubsonicRoutingDataSourceFactory(
+                        clients = { subsonic.routingClients() },
+                        fallback = cloud.routing(playbackDefaultDataSourceFactory(this)),
+                    ),
                 ),
-            )
+            ),
         )
     }
     val automixAnalyzer by lazy {

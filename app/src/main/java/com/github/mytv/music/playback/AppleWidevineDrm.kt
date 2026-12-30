@@ -18,12 +18,16 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import java.io.IOException
 import java.util.UUID
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Apple Music 整曲的 Widevine 授权。
@@ -51,13 +55,9 @@ class AppleWidevineDrmCallback(
     private val adamId: String,
     private val pssh: String,
     private val isLibrary: Boolean = false,
+    /** 复用共享连接池（与 Spotify 一致），避免每首歌重建客户端导致冷握手和连接池泄漏。 */
+    internal val client: OkHttpClient = NativeHttp.client,
 ) : MediaDrmCallback {
-
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .callTimeout(45, TimeUnit.SECONDS)
-        .build()
 
     override fun executeKeyRequest(uuid: UUID, request: ExoMediaDrm.KeyRequest): MediaDrmCallback.Response {
         if (uuid != C.WIDEVINE_UUID) {
@@ -114,6 +114,7 @@ class AppleWidevineDrmCallback(
                 if (!response.isSuccessful) {
                     throw IllegalStateException("授权失败 HTTP ${response.code}: ${text.take(200)}")
                 }
+                markLicenseConnectionWarm()
                 text
             }
         }.getOrElse {
@@ -197,6 +198,58 @@ class AppleWidevineDrmCallback(
 
     companion object {
         private const val TAG = "AppleDrm"
+        private const val WARMUP_COOLDOWN_MS = 45_000L
+        private val lastWarmOrLicenseAt = AtomicLong(0L)
+
+        internal fun markLicenseConnectionWarm(nowMs: Long = System.currentTimeMillis()) {
+            lastWarmOrLicenseAt.set(nowMs)
+        }
+
+        internal fun resetWarmUpForTest() {
+            lastWarmOrLicenseAt.set(0L)
+        }
+
+        internal fun shouldWarmUp(nowMs: Long = System.currentTimeMillis()): Boolean {
+            while (true) {
+                val previous = lastWarmOrLicenseAt.get()
+                val elapsed = nowMs - previous
+                if (previous > 0L && elapsed in 0L until WARMUP_COOLDOWN_MS) return false
+                if (lastWarmOrLicenseAt.compareAndSet(previous, nowMs)) return true
+            }
+        }
+
+        /**
+         * 异步预热 `play.itunes.apple.com` 的 DNS / TCP / TLS / HTTP/2 连接。
+         *
+         * Apple 整曲起播前要先串行拉取 HLS 清单和 init 段（数百毫秒），此时并发触发一次轻量
+         * `HEAD` 预连，让 [NativeHttp.client] 连接池提前建好到授权主机的热连接；等到 Media3
+         * 发起 Widevine license 请求时可直接复用，省掉一次跨境冷握手。
+         */
+        internal fun warmUpConnection(
+            client: OkHttpClient = NativeHttp.client,
+            url: String = LICENSE_ENDPOINT,
+            nowMs: Long = System.currentTimeMillis(),
+        ): Boolean {
+            if (!shouldWarmUp(nowMs)) return false
+            val request = Request.Builder()
+                .url(url)
+                .head()
+                .header("Origin", APPLE_WEB_ORIGIN)
+                .header("Referer", "$APPLE_WEB_ORIGIN/")
+                .header("User-Agent", NativeHttp.DEFAULT_USER_AGENT)
+                .build()
+            client.newCall(request).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    // 预热失败不锁死冷却窗，下次起播允许重试
+                    lastWarmOrLicenseAt.compareAndSet(nowMs, 0L)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.close()
+                }
+            })
+            return true
+        }
 
         /** 设备上有没有能解 [mimeType] 的安全解码器（fMP4 + Widevine L1 的音频要靠它）。 */
         internal fun hasSecureDecoder(mimeType: String): Boolean = runCatching {

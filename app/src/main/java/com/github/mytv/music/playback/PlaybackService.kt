@@ -157,7 +157,11 @@ class PlaybackService : MediaSessionService() {
         // 汽水边下边解的增长文件要先拦下来：没下到的区域要阻塞等待，普通 FileDataSource 会直接 EOF
         val upstream = SodaStreamDataSourceFactory(
             fallback = app?.streamDataSourceFactory
-                ?: BilibiliCdnFactory(fallback = MHubTls.RoutingFactory(fallback = playbackDefaultDataSourceFactory(this))),
+                ?: BilibiliCdnFactory(
+                    fallback = AppleCdnFactory(
+                        fallback = MHubTls.RoutingFactory(fallback = playbackDefaultDataSourceFactory(this)),
+                    ),
+                ),
         )
         val baseFactory = DefaultMediaSourceFactory(
                 cache?.let {
