@@ -14,6 +14,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.exoplayer.DecoderReuseEvaluation
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.Renderer
@@ -103,7 +104,16 @@ class PlaybackService : MediaSessionService() {
     private val notificationActions by lazy { MediaCardNotificationActions(this) }
     /** 两路播放器各自的过渡效果参数（低通 / 高通 / 回声），和音频线程共享。 */
     private val crossfadeParams = arrayOf(CrossfadeParams(), CrossfadeParams())
-    private lateinit var mediaSourceFactory: MediaSource.Factory
+    private val appleDrmPool = AppleDrmSessionPool(cookieProvider = { AppleSession.cookie })
+    private val appleSegmentPrebuffer = AppleSegmentPrebuffer()
+    private var applePreloaderBackend: ApplePlaybackPreloader.Backend? = null
+    private val spotifyDrmManagers = object : java.util.LinkedHashMap<String, DrmSessionManager>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, DrmSessionManager>?): Boolean =
+            size > MAX_SPOTIFY_DRM_MANAGERS
+    }
+    private val drmLock = Any()
+    private val drmInfoLogged = java.util.concurrent.atomic.AtomicBoolean(false)
+    private lateinit var playbackDataSourceFactory: androidx.media3.datasource.DataSource.Factory
     private val handler = Handler(Looper.getMainLooper())
     private val foregroundGuard = Runnable { ensureForegroundOrStop() }
 
@@ -137,16 +147,6 @@ class PlaybackService : MediaSessionService() {
         // 冷启动竞态：媒体按键 / 续播可以在设置流首帧到达前把服务拉起来，那时候
         // AppleSession 还是空的，授权会白跑一次。先主动取一次。
         app?.appScope?.let { AppleSession.refreshAsync(app.settings, it) }
-        // Apple Music 整曲是 Widevine 加密的 HLS，交给设备自带的 CDM 解。
-        // 只有带 DrmConfiguration 的 MediaItem 才走这套，其余源原样播放。
-        //
-        // 每个 MediaItem 单独建一个 session manager：adamId / PSSH 必须按曲目绑进回调里，
-        // 而 ExoMediaDrm.KeyRequest.getLicenseServerUrl() 拿到的是 CDM 从 PSSH 解出来的默认
-        // 授权地址（Apple 的 PSSH 里没有），是空的，搭在 licenseUri 上的参数到不了回调。
-        // 按 licenseUri 缓存，换歌不重复建。
-        val drmManagers = mutableMapOf<String, DrmSessionManager>()
-        val drmLock = Any()
-        val drmInfoLogged = java.util.concurrent.atomic.AtomicBoolean(false)
         // 本地歌的 WebDAV 副本要带认证和证书钉住：按地址把 WebDAV 服务器下面的请求交给它自己的客户端，
         // 其余原样走默认工厂。包在缓存里面，云端副本和在线歌一样进播放缓存，但不会存进“下载”
         //
@@ -155,7 +155,7 @@ class PlaybackService : MediaSessionService() {
         // 最外面再包一层 B 站 CDN 的防盗链：ExoPlayer 默认那把 UA 会被 *.bilivideo.com 403，
         // 取流拿到的地址自己放不出来。见 BilibiliCdnFactory。
         // 汽水边下边解的增长文件要先拦下来：没下到的区域要阻塞等待，普通 FileDataSource 会直接 EOF
-        val upstream = SodaStreamDataSourceFactory(
+        val rawUpstream = SodaStreamDataSourceFactory(
             fallback = app?.streamDataSourceFactory
                 ?: BilibiliCdnFactory(
                     fallback = AppleCdnFactory(
@@ -163,77 +163,58 @@ class PlaybackService : MediaSessionService() {
                     ),
                 ),
         )
-        val baseFactory = DefaultMediaSourceFactory(
-                cache?.let {
-                    val direct = upstream
-                    LiveBypassDataSourceFactory(
-                        // 磁盘满/缓存写失败时丢掉缓存直接在线读，不能让播放跟着报错
-                        cached = CacheDataSource.Factory()
-                            .setCache(it)
-                            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-                            .setUpstreamDataSourceFactory(direct),
-                        direct = direct,
-                        isLive = { uri ->
-                            val host = uri.host.orEmpty()
-                            // 本机文件（本地音乐的 content://、下载的 file://）直接读：
-                            // 走缓存只会把文件再抄一份进播放缓存，还挤掉在线歌曲的缓存
-                            uri.scheme == "content" || uri.scheme == "file" ||
-                                host == YUNTING_LIVE_HOST || (host.endsWith(".radio.cn") && uri.path.orEmpty().endsWith(".m3u8"))
-                        },
-                        cacheEnabled = { PlaybackCachePolicy.enabled },
-                    )
-                } ?: upstream,
-                ApeExtractorsFactory(DefaultExtractorsFactory()),
-            ).setDrmSessionManagerProvider { mediaItem ->
-                val drm = mediaItem.localConfiguration?.drmConfiguration
-                if (drm?.scheme != C.WIDEVINE_UUID) return@setDrmSessionManagerProvider DrmSessionManager.DRM_UNSUPPORTED
-                val uri = drm.licenseUri?.toString().orEmpty()
-                if (drmInfoLogged.compareAndSet(false, true)) logDrmInfo()
-                synchronized(drmLock) {
-                    drmManagers.getOrPut(uri) {
-                        if (SpotifyWidevineDrmCallback.isSpotifyLicenseUri(uri)) {
-                            // Spotify 整曲：凭据由 provider 取流时写进 SpotifyDrmSession，
-                            // 这里只按曲目建会话管理器（同一首重放不重复建）。
-                            val trackId = SpotifyWidevineDrmCallback.trackIdFrom(uri)
-                            AppLog.i("PlaybackDrm", "建 Spotify Widevine session manager track=$trackId")
-                            DefaultDrmSessionManager.Builder()
-                                .setMultiSession(true)
-                                .setUuidAndExoMediaDrmProvider(
-                                    C.WIDEVINE_UUID,
-                                    SpotifyWidevineDrmCallback.MEDIA_DRM_PROVIDER,
-                                )
-                                .build(SpotifyWidevineDrmCallback(trackId))
-                        } else {
-                            val params = AppleWidevineDrmCallback.parseQuery(uri)
-                            AppLog.i(
-                                "PlaybackDrm",
-                                "建 Widevine session manager adamId=${params["adamId"]} pssh=${params["pssh"]?.length ?: 0}B",
-                            )
-                            DefaultDrmSessionManager.Builder()
-                                // 清单里两把 key 各保各的段：默认 key 保开头 30s 左右，轮换 key
-                                // 保正片。过界时两把 key 要同时在，所以开多会话。
-                                .setMultiSession(true)
-                                // 安全解码器、L1 拿不到证书退 L3，详见 WidevineMediaDrm
-                                .setUuidAndExoMediaDrmProvider(
-                                    C.WIDEVINE_UUID,
-                                    WidevineMediaDrm.PROVIDER,
-                                )
-                                .build(
-                                    AppleWidevineDrmCallback(
-                                        cookieProvider = { AppleSession.cookie },
-                                        adamId = params["adamId"].orEmpty(),
-                                        pssh = params["pssh"].orEmpty(),
-                                        isLibrary = params["library"] == "1",
-                                    ),
-                                )
-                        }
-                    }
-                }
-            }
-        mediaSourceFactory = AppleIntroMediaSourceFactory(baseFactory)
-        // 伴唱的本机分离 / 伴奏版要另起解码器读同一首，用同一套数据源
-        com.github.mytv.music.playback.karaoke.KaraokeSources.mediaSourceFactory = mediaSourceFactory
+        // 挂在 LiveBypassDataSourceFactory 的 upstream 侧：无论 PlaybackCachePolicy 开或关，
+        // 命中内存首段预缓冲都能 < 1ms 吐出开头 ~6s 音频；关闭播放缓存时 0 字节落盘。
+        val upstream = appleSegmentPrebuffer.wrapFactory(rawUpstream)
+        playbackDataSourceFactory = cache?.let {
+            val direct = upstream
+            LiveBypassDataSourceFactory(
+                // 磁盘满/缓存写失败时丢掉缓存直接在线读，不能让播放跟着报错
+                cached = CacheDataSource.Factory()
+                    .setCache(it)
+                    .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+                    .setUpstreamDataSourceFactory(direct),
+                direct = direct,
+                isLive = { uri ->
+                    val host = uri.host.orEmpty()
+                    // 本机文件（本地音乐的 content://、下载的 file://）直接读：
+                    // 走缓存只会把文件再抄一份进播放缓存，还挤掉在线歌曲的缓存
+                    uri.scheme == "content" || uri.scheme == "file" ||
+                        host == YUNTING_LIVE_HOST || (host.endsWith(".radio.cn") && uri.path.orEmpty().endsWith(".m3u8"))
+                },
+                cacheEnabled = { PlaybackCachePolicy.enabled },
+            )
+        } ?: upstream
+        // 伴唱的本机分离 / 伴奏版另起独立解码器，使用不入主池的独立 DRM 工厂，避免跨 looper 共享
+        com.github.mytv.music.playback.karaoke.KaraokeSources.mediaSourceFactory =
+            createMediaSourceFactory { null }
         val primary = newPlayer(SOURCE_PRIMARY)
+        primary.setPreloadConfiguration(ExoPlayer.PreloadConfiguration(PRELOAD_NEXT_DURATION_US))
+        appleDrmPool.bindPlaybackLooper(primary.playbackLooper)
+        applePreloaderBackend = object : ApplePlaybackPreloader.Backend {
+            override fun preacquireDrm(trackKey: String, adamId: String, pssh: String, isLibrary: Boolean): Boolean =
+                appleDrmPool.preacquire(trackKey, adamId, pssh, isLibrary)
+
+            override suspend fun prebufferFirstSegment(trackKey: String, playlistBody: String): Boolean {
+                val target = AppleHlsFirstSegment.extract(playlistBody) ?: return false
+                return appleSegmentPrebuffer.prebuffer(trackKey, target)
+            }
+
+            override fun retainOnly(keepTrackKeys: Set<String>) {
+                appleDrmPool.retainOnly(keepTrackKeys)
+                appleSegmentPrebuffer.retainOnly(keepTrackKeys)
+            }
+
+            override fun invalidateTrack(trackKey: String) {
+                appleDrmPool.invalidateTrack(trackKey)
+                appleSegmentPrebuffer.invalidateTrack(trackKey)
+            }
+
+            override fun clearAll() {
+                appleSegmentPrebuffer.clear()
+                appleDrmPool.clearAll()
+            }
+        }.also(ApplePlaybackPreloader::attach)
         // 音频焦点不在这里定：等设置流到了再按「独占播放」申请（见 observeExclusivePlayback）。
         // 默认开的用户马上就申请；关掉的用户启动时不会先抢走别的应用的声音再放开。
         player = primary
@@ -373,11 +354,51 @@ class PlaybackService : MediaSessionService() {
     }
 
     /**
+     * 为每一路播放器构造绑定自身 `playbackLooper` 的媒体源工厂：
+     * 主播放器命中并复用 [appleDrmPool] / [spotifyDrmManagers]；交叉淡化预载副播放器在换主前
+     * 持有不同 looper，直接创建未入池的独立 DRM 管理器，避免混编队列中跨 looper 共享实例崩溃。
+     */
+    private fun createMediaSourceFactory(ownerLooper: () -> Looper?): MediaSource.Factory {
+        val base = DefaultMediaSourceFactory(
+            playbackDataSourceFactory,
+            ApeExtractorsFactory(DefaultExtractorsFactory()),
+        ).setDrmSessionManagerProvider { mediaItem ->
+            val drm = mediaItem.localConfiguration?.drmConfiguration
+            if (drm?.scheme != C.WIDEVINE_UUID) return@setDrmSessionManagerProvider DrmSessionManager.DRM_UNSUPPORTED
+            val uri = drm.licenseUri?.toString().orEmpty()
+            if (drmInfoLogged.compareAndSet(false, true)) logDrmInfo()
+            val looper = ownerLooper()
+            if (SpotifyWidevineDrmCallback.isSpotifyLicenseUri(uri)) {
+                val trackId = SpotifyWidevineDrmCallback.trackIdFrom(uri)
+                fun buildSpotify(): DrmSessionManager {
+                    AppLog.i("PlaybackDrm", "建 Spotify Widevine session manager track=$trackId")
+                    return DefaultDrmSessionManager.Builder()
+                        .setMultiSession(true)
+                        .setUuidAndExoMediaDrmProvider(
+                            C.WIDEVINE_UUID,
+                            SpotifyWidevineDrmCallback.MEDIA_DRM_PROVIDER,
+                        )
+                        .build(SpotifyWidevineDrmCallback(trackId))
+                }
+                val isPrimaryLooper = looper != null && looper === player?.playbackLooper
+                if (!isPrimaryLooper) buildSpotify() else synchronized(drmLock) {
+                    spotifyDrmManagers.getOrPut(uri, ::buildSpotify)
+                }
+            } else {
+                appleDrmPool.getOrCreateFor(looper, uri)
+            }
+        }
+        return AppleIntroMediaSourceFactory(base)
+    }
+
+    /**
      * 每个播放器都按同一套配置建：随机顺序、节拍分析的换歌通知、缓存 / 换源 / DRM 都一致。
      * [source] 决定哪一路的音频可以喂给律动分析——同时有两路在解时只能认当前出声的那一路。
      */
     private fun newPlayer(source: Int): ExoPlayer {
         val app = application as? MyMusicApp
+        var createdRef: ExoPlayer? = null
+        val factory = createMediaSourceFactory { createdRef?.playbackLooper }
         val builder = ExoPlayer.Builder(this).setAudioAttributes(
             MEDIA_ATTRIBUTES,
             // 预载的下一首不抢音频焦点：两路都申请的话，后起的那一路会把正在放的那一路暂停。
@@ -386,7 +407,19 @@ class PlaybackService : MediaSessionService() {
         ).setHandleAudioBecomingNoisy(true)
             // 息屏后在线播放也要保持网络和 CPU，避免 Wi-Fi 休眠导致卡住
             .setWakeMode(C.WAKE_MODE_NETWORK)
-            .setMediaSourceFactory(mediaSourceFactory)
+            .setMediaSourceFactory(factory)
+            .setLoadControl(
+                // 纯音频起播缓冲从默认 2,500ms 压至 350ms（256k AAC 仅 ~11KB），
+                // 最大缓冲 25s 既防卡顿又让 PreloadConfiguration 更快进入下一首预缓冲。
+                DefaultLoadControl.Builder()
+                    .setBufferDurationsMs(
+                        AUDIO_MIN_BUFFER_MS,
+                        AUDIO_MAX_BUFFER_MS,
+                        AUDIO_BUFFER_FOR_PLAYBACK_MS,
+                        AUDIO_BUFFER_FOR_REBUFFER_MS,
+                    )
+                    .build(),
+            )
         app?.let {
             builder.setRenderersFactory(
                 // FLAC 统一用内嵌的 libFLAC，绕开厂商 24 位解码器的卡死/静音；其它格式不受影响
@@ -400,6 +433,7 @@ class PlaybackService : MediaSessionService() {
             )
         }
         val created = builder.build()
+        createdRef = created
         // 随机顺序跟着队列改动走：随机时“下一首播放”照样下一首放，解析完换地址也不会跳到别的歌
         created.setShuffleOrder(QueueShuffleOrder())
         created.addListener(object : Player.Listener {
@@ -418,10 +452,18 @@ class PlaybackService : MediaSessionService() {
                 if (created === player) {
                     com.github.mytv.music.playback.karaoke.KaraokeSources.onCurrentItem(mediaItem)
                     Karaoke.onCurrentMedia(mediaItem?.mediaId.orEmpty())
+                    val mediaId = mediaItem?.mediaId.orEmpty()
+                    if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && mediaId.isNotBlank()) {
+                        PlaybackLatencyTracer.begin(mediaId, PlaybackLatencyTracer.TriggerMode.AutoAdvance)
+                        // 无缝连播时 AudioTrack 不会重新暂停再起，此刻已是新歌首帧出声
+                        if (created.playbackState == Player.STATE_READY && created.isPlaying) {
+                            PlaybackLatencyTracer.markFirstAudioFrame(mediaId)
+                        }
+                    }
                 }
             }
         })
-        // 真正在解的音频格式：只认当前出声的那一路（交叉淡化的另一路等换主时再补上）
+        // 真正在解的音频格式与真实出声节点：只认当前出声的那一路（交叉淡化的另一路等换主时再补上）
         created.addAnalyticsListener(object : AnalyticsListener {
             override fun onAudioInputFormatChanged(
                 eventTime: AnalyticsListener.EventTime,
@@ -429,6 +471,21 @@ class PlaybackService : MediaSessionService() {
                 decoderReuseEvaluation: DecoderReuseEvaluation?,
             ) {
                 if (created === player) publishActualAudio(created, format)
+            }
+
+            override fun onPlaybackStateChanged(eventTime: AnalyticsListener.EventTime, state: Int) {
+                if (created === player && state == Player.STATE_READY) {
+                    created.currentMediaItem?.mediaId?.let(PlaybackLatencyTracer::markPlayerReady)
+                }
+            }
+
+            override fun onAudioPositionAdvancing(
+                eventTime: AnalyticsListener.EventTime,
+                playoutStartSystemTimeMs: Long,
+            ) {
+                if (created === player) {
+                    created.currentMediaItem?.mediaId?.let(PlaybackLatencyTracer::markFirstAudioFrame)
+                }
             }
         })
         app?.rhythmAnalyzer?.let { analyzer ->
@@ -456,7 +513,11 @@ class PlaybackService : MediaSessionService() {
      */
     private fun promoteTo(next: ExoPlayer, slot: Int) {
         player?.removeListener(mediaButtonStateListener)
+        player?.setPreloadConfiguration(ExoPlayer.PreloadConfiguration.DEFAULT)
         player = next
+        next.setPreloadConfiguration(ExoPlayer.PreloadConfiguration(PRELOAD_NEXT_DURATION_US))
+        synchronized(drmLock) { spotifyDrmManagers.clear() }
+        appleDrmPool.bindPlaybackLooper(next.playbackLooper)
         session?.setPlayer(next)
         com.github.mytv.music.playback.karaoke.KaraokeSources.onCurrentItem(next.currentMediaItem)
         Karaoke.onCurrentMedia(next.currentMediaItem?.mediaId.orEmpty())
@@ -623,6 +684,10 @@ class PlaybackService : MediaSessionService() {
         (application as? MyMusicApp)?.rhythmAnalyzer?.setActive(false)
         session?.release()
         session = null
+        applePreloaderBackend?.let(ApplePlaybackPreloader::detach)
+        applePreloaderBackend = null
+        appleSegmentPrebuffer.clear()
+        appleDrmPool.releaseAll()
         player?.removeListener(mediaButtonStateListener)
         player?.release()
         player = null
@@ -729,6 +794,12 @@ class PlaybackService : MediaSessionService() {
         private const val GUARD_CHANNEL = "playback_resume"
         private const val GUARD_NOTIFICATION_ID = 0x6d6d
         private const val OPEN_PLAYER_REQUEST = 0x6d65
+        private const val MAX_SPOTIFY_DRM_MANAGERS = 8
+        private const val PRELOAD_NEXT_DURATION_US = 5_000_000L
+        private const val AUDIO_MIN_BUFFER_MS = 15_000
+        private const val AUDIO_MAX_BUFFER_MS = 25_000
+        private const val AUDIO_BUFFER_FOR_PLAYBACK_MS = 350
+        private const val AUDIO_BUFFER_FOR_REBUFFER_MS = 1_500
 
         @Volatile
         private var running: java.lang.ref.WeakReference<PlaybackService>? = null

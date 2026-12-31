@@ -41,6 +41,13 @@ open class MusicRepository(
         quality: AudioQuality = AudioQuality.Auto,
     ): PlayableStream = requireProvider(song.source).playableStream(cookie, song, workDir, quality)
 
+    /** Apple 可见列表超轻量预备：仅静态 CDN 清单 + init 段，不发 amp-api、不发 DRM、不拉音频。 */
+    open suspend fun warmAppleManifest(
+        song: Song,
+        workDir: File,
+    ): PlayableStream? =
+        (NativeProviders.get("apple") as? com.github.mytv.music.data.native.AppleProvider)?.warmManifest(song, workDir)
+
     /** 只确认当前曲这一档能取到；默认没有额外副作用，需要避免整曲准备的平台会覆盖。 */
     open suspend fun probeStream(
         song: Song,

@@ -107,10 +107,14 @@ class AppleWidevineDrmCallback(
                 }
             }
             .build()
+        val httpStartedAt = System.nanoTime()
+        var httpMs = 0L
+        PlaybackLatencyTracer.markDrmStart(adamId)
         val body = runCatching {
             client.newCall(httpRequest).execute().use { response ->
                 val text = response.body?.string().orEmpty()
-                AppLog.d(TAG, "授权响应 HTTP=${response.code} len=${text.length} body=${text.take(400)}")
+                httpMs = (System.nanoTime() - httpStartedAt) / 1_000_000L
+                AppLog.d(TAG, "授权响应 HTTP=${response.code} ${httpMs}ms len=${text.length} body=${text.take(400)}")
                 if (!response.isSuccessful) {
                     throw IllegalStateException("授权失败 HTTP ${response.code}: ${text.take(200)}")
                 }
@@ -140,6 +144,11 @@ class AppleWidevineDrmCallback(
                 AppLog.e(TAG, "license base64 解不开", it)
                 throw failure(uuid, it)
             }
+        PlaybackLatencyTracer.markDrmHttpDone(
+            adamId = adamId,
+            httpMs = httpMs,
+            securityLevel = if (WidevineMediaDrm.l1Unusable) "L3" else "",
+        )
         AppLog.i(TAG, "授权成功，license ${bytes.size}B kid=${licenseKeyIds(bytes)}")
         return MediaDrmCallback.Response(bytes)
     }
@@ -170,20 +179,7 @@ class AppleWidevineDrmCallback(
     }
 
     /** 从 Cookie 串里挑 `media-user-token`；用户只贴了 token 本身也认。 */
-    internal fun mediaUserToken(): String {
-        val cookie = cookieProvider()
-        val named = cookie.split(';')
-            .mapNotNull { part ->
-                val index = part.indexOf('=')
-                if (index <= 0) null else part.substring(0, index).trim() to part.substring(index + 1).trim()
-            }
-            .firstOrNull { it.first == "media-user-token" }
-            ?.second
-            .orEmpty()
-        return named.ifBlank {
-            cookie.trim().takeIf { it.isNotBlank() && !it.contains('=') && !it.contains(';') }.orEmpty()
-        }
-    }
+    internal fun mediaUserToken(): String = extractMediaUserToken(cookieProvider())
 
     @Serializable
     private data class AppleLicenseRequest(
@@ -200,6 +196,22 @@ class AppleWidevineDrmCallback(
         private const val TAG = "AppleDrm"
         private const val WARMUP_COOLDOWN_MS = 45_000L
         private val lastWarmOrLicenseAt = AtomicLong(0L)
+
+        internal fun extractMediaUserToken(cookie: String): String {
+            val named = cookie.split(';')
+                .mapNotNull { part ->
+                    val index = part.indexOf('=')
+                    if (index <= 0) null else part.substring(0, index).trim() to part.substring(index + 1).trim()
+                }
+                .firstOrNull { it.first == "media-user-token" }
+                ?.second
+                .orEmpty()
+            return named.ifBlank {
+                cookie.trim().takeIf { it.isNotBlank() && !it.contains('=') && !it.contains(';') }.orEmpty()
+            }
+        }
+
+        internal fun hasMediaUserToken(cookie: String): Boolean = extractMediaUserToken(cookie).isNotBlank()
 
         internal fun markLicenseConnectionWarm(nowMs: Long = System.currentTimeMillis()) {
             lastWarmOrLicenseAt.set(nowMs)

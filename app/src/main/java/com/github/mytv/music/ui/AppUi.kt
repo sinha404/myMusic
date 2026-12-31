@@ -240,6 +240,7 @@ class MusicActions(private val model: MusicViewModel) {
     fun openNowPlaying() = model.openNowPlaying()
     fun openPlaybackOrigin() = model.openPlaybackOrigin()
     fun consumePlaybackLocate() = model.consumePlaybackLocate()
+    fun onVisibleAppleSongs(songs: List<Song>) = model.onVisibleAppleSongs(songs)
     fun playQueueIndex(index: Int) = model.playQueueIndex(index)
     fun moveQueueItemNext(index: Int, songKey: String) = model.moveQueueItemNext(index, songKey)
     /** 手机点歌的上移 / 下移：同 Player.moveMediaItem，挪不成返回 false。 */

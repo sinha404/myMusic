@@ -30,10 +30,22 @@ internal class LiveBypassDataSourceFactory(
         }
 
         override fun open(dataSpec: DataSpec): Long {
-            val source = (if (isLive(dataSpec.uri) || !cacheEnabled()) direct else cached).createDataSource()
+            val useCache = !isLive(dataSpec.uri) && cacheEnabled()
+            val startedAt = System.nanoTime()
+            val source = (if (useCache) cached else direct).createDataSource()
             listeners.forEach(source::addTransferListener)
             delegate = source
-            return source.open(dataSpec)
+            val result = source.open(dataSpec)
+            // 若命中磁盘缓存，上游不会触发 Network/RamPrebuffer 记点，这里补记一次 DiskCache 供诊断区分
+            if (useCache && AppleCdnFactory.covers(dataSpec.uri.scheme, dataSpec.uri.host)) {
+                val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L
+                PlaybackLatencyTracer.markFirstSegment(
+                    songKey = null,
+                    source = PlaybackLatencyTracer.SegmentSource.DiskCache,
+                    latencyMs = elapsedMs,
+                )
+            }
+            return result
         }
 
         override fun read(buffer: ByteArray, offset: Int, length: Int): Int =

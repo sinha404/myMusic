@@ -38,6 +38,7 @@ import com.github.mytv.music.data.sync.SyncCoordinator
 import com.github.mytv.music.data.update.UpdateRepository
 import com.github.mytv.music.playback.AdjustableLruEvictor
 import com.github.mytv.music.playback.AppleSession
+import com.github.mytv.music.playback.AppleWidevineDrmCallback
 import com.github.mytv.music.playback.AppleCdnFactory
 import com.github.mytv.music.playback.BilibiliCdnFactory
 import com.github.mytv.music.playback.playbackDefaultDataSourceFactory
@@ -340,11 +341,21 @@ class MyMusicApp : Application(), ViewModelStoreOwner, Configuration.Provider {
         var neteaseWeblogDeviceReady = false
         // MHub 登录时上报的设备号：只在登录 body 里出现一次，落盘让每次登录都是同一台设备
         var mhubLoginDeviceReady = false
+        var lastWarmedAppleCookie = ""
         appScope.launch(Dispatchers.IO) {
             settings.state.collect { values ->
                 PlayReportHub.setEnabled(values.playReportEnabled)
                 PlayReportHub.updateCookies(values.cookies)
                 AppleSession.update(values.cookies)
+                // 仅在启用 Apple 源且 Apple 登录态首次出现/变更时预热授权主机连接（受 45s 冷却保护），
+                // 避免无关设置项变动反复触发，同时让首首冷点跳过 330ms 主机冷握手
+                if ("apple" in values.aggregation.enabledProviders &&
+                    AppleSession.cookie != lastWarmedAppleCookie &&
+                    AppleWidevineDrmCallback.hasMediaUserToken(AppleSession.cookie)
+                ) {
+                    lastWarmedAppleCookie = AppleSession.cookie
+                    AppleWidevineDrmCallback.warmUpConnection()
+                }
                 SodaProvider.configureFallbackDeviceId(values.sodaReportDeviceId)
                 // 登录设备身份：落盘的那一份，所有二维码复用（服务端按它补发 odin_tt）。
                 // 启动时过一遍 sodaLoginDevice()：它负责生成，也给上一版生成却没记时间戳的

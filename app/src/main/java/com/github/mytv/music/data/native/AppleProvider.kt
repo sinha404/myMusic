@@ -8,16 +8,21 @@ import com.github.mytv.music.data.PlaylistCategory
 import com.github.mytv.music.data.ProviderInfo
 import com.github.mytv.music.data.Song
 import com.github.mytv.music.data.TopList
+import com.github.mytv.music.playback.ApplePlaybackPreloader
 import com.github.mytv.music.playback.AppleWidevineDrmCallback
+import com.github.mytv.music.playback.PlaybackLatencyTracer
 import android.content.Context
 import java.io.File
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonPrimitive
 import java.net.URI
 import java.net.URLDecoder
@@ -53,11 +58,34 @@ private val APPLE_INFO = ProviderInfo(
     hotSongs = true,
 )
 
-class AppleProvider : BaseNativeProvider(APPLE_INFO) {
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+class AppleProvider internal constructor(
+    private val ampApiBase: String = AMP_API,
+    private val warmUpLicense: () -> Unit = { AppleWidevineDrmCallback.warmUpConnection() },
+    private val preacquireDrm: (trackKey: String, adamId: String, pssh: String) -> Unit = { trackKey, adamId, pssh ->
+        ApplePlaybackPreloader.preacquireDrm(trackKey, adamId, pssh)
+    },
+    private val fileUriOf: (File) -> String = { file ->
+        runCatching { android.net.Uri.fromFile(file).toString() }.getOrElse { file.toURI().toString() }
+    },
+) : BaseNativeProvider(APPLE_INFO) {
+    constructor() : this(ampApiBase = AMP_API)
+
     private val json = NativeHttp.json
 
     @Volatile
     private var cachedToken: String = ""
+
+    /**
+     * 记录目录 `enhancedHls` 仅含 FairPlay（缺 256k Widevine）的曲目 ID，
+     * 后续冷点或重播直接走 `/v1/play/assets`，不再重复试探旧资产（有界防泄漏）。
+     */
+    private val fairPlayOnlyEnhancedIds = java.util.Collections.synchronizedMap(
+        object : java.util.LinkedHashMap<String, Boolean>(64, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean =
+                size > MAX_FAIRPLAY_ONLY_MEMORY
+        },
+    )
 
     /** 只有一档，探测成本低；仍按 cookie 缓存，避免每次进设置页重复解析。 */
     private val availableQualityCache = java.util.concurrent.ConcurrentHashMap<String, List<AudioQualityOption>>()
@@ -138,45 +166,152 @@ class AppleProvider : BaseNativeProvider(APPLE_INFO) {
         if (quality == AudioQuality.Preview) {
             return applePreviewStream(applePreviewUrl(cookie, song))
         }
+        val loggedIn = mediaUserToken(cookie).isNotBlank()
         // 已登录要走 Widevine 整曲时，边拉 HLS 清单边异步预热授权主机连接，把冷握手藏在取流阶段
-        if (mediaUserToken(cookie).isNotBlank()) {
-            AppleWidevineDrmCallback.warmUpConnection()
+        if (loggedIn) {
+            warmUpLicense()
         }
-        // 官方客户端（MusicKit v3 prepareCatalogSong）走 /v1/play/assets 拿清单，和目录里
-        // enhancedHls 指向的**不是同一份资产**：后者有一类只带 FairPlay 密钥（安卓放不了），
-        // play/assets 回的那份带 Widevine。按这个顺序试，前一份拿不到 Widevine 再换下一份。
-        val candidates = listOf<suspend () -> String?>(
-            { applePlaybackAsset(cookie, song) },
-            { song.extra[EXTRA_APPLE_HLS] },
-            { appleEnhancedHls(cookie, song) },
-        )
+        // 优先走目录响应已免费附带的 enhancedHls（0 次 amp-api 往返、省 215ms 且大幅降接口压力），
+        // 但严格守门：仅接受 ≥256k 且带 Widevine PSSH 的清单；少数老资产（如 HLSMusic211 仅 FairPlay
+        // 或低于 256k）立即回落官方 /v1/play/assets 并记账，绝不降级到 128k 或 30 秒试听。
+        val catalogHls = song.extra[EXTRA_APPLE_HLS]?.takeIf { it.isNotBlank() }
         val tried = mutableSetOf<String>()
-        for (candidate in candidates) {
+        var lowerTierFallback: Pair<String, AppleHlsVariant>? = null
+
+        if (catalogHls != null && song.id !in fairPlayOnlyEnhancedIds && tried.add(catalogHls)) {
+            AppLog.d(TAG, "playableStream ${song.name} 优先目录 enhancedHls=${catalogHls.take(80)}")
+            when (val lookup = appleHlsVariant(catalogHls, song.key, requireHighBitrate = true)) {
+                is VariantLookup.Found -> {
+                    return finalizeWidevineStream(
+                        song = song,
+                        variant = lookup.variant,
+                        workDir = workDir,
+                        loggedIn = loggedIn,
+                        triggerDrmPreacquire = true,
+                        pathLabel = "enhancedHls",
+                    )
+                }
+                VariantLookup.NoWidevineHighBitrate -> {
+                    // 清单与媒体子清单均已解析，确认缺 256k Widevine：记账避免下次重复试探，转 /v1/play/assets
+                    if (song.id.isNotBlank()) fairPlayOnlyEnhancedIds[song.id] = true
+                    AppLog.d(TAG, "目录 enhancedHls 缺 256k Widevine，转走 /v1/play/assets: ${song.name}")
+                }
+                VariantLookup.NetworkError -> {
+                    // 临时网络抖动不拉黑目录资产，本次直接回落 /v1/play/assets
+                    AppLog.d(TAG, "目录 enhancedHls 网络异常，本次回落 /v1/play/assets: ${song.name}")
+                }
+            }
+        }
+
+        val fallbackCandidates = listOf<Pair<String, suspend () -> String?>>(
+            "play_assets" to { applePlaybackAsset(cookie, song) },
+            "catalog_hls" to { appleEnhancedHls(cookie, song) },
+        )
+        for ((pathLabel, candidate) in fallbackCandidates) {
             val master = candidate()?.takeIf { it.isNotBlank() && tried.add(it) } ?: continue
-            AppLog.d(TAG, "playableStream ${song.name} master=${master.take(80)}")
-            val variant = appleHlsVariant(master)
+            AppLog.d(TAG, "playableStream ${song.name} $pathLabel master=${master.take(80)}")
+            val variant = (appleHlsVariant(master, song.key, requireHighBitrate = false) as? VariantLookup.Found)?.variant
             if (variant == null) {
                 AppLog.w(TAG, "整曲清单没解析出可用档位，换下一份: $master")
                 continue
             }
-            val (url, introUrl) = appleLocalPlaylists(song, variant, workDir)
-            AppLog.i(TAG, "整曲就绪 ${song.name} ${variant.bitrate}kbps 开头段=${introUrl != null} ${variant.playlistUrl.take(100)}")
-            return PlayableStream(
-                url = url,
-                ext = "m4a",
-                bitrate = variant.bitrate,
-                level = variant.quality.id,
-                extra = buildMap {
-                    put(AppleWidevineDrmCallback.EXTRA_DRM_SCHEME, AppleWidevineDrmCallback.DRM_SCHEME_WIDEVINE)
-                    put(AppleWidevineDrmCallback.EXTRA_DRM_PSSH, variant.pssh)
-                    put(AppleWidevineDrmCallback.EXTRA_DRM_ADAM_ID, song.id)
-                    if (introUrl != null) put(AppleWidevineDrmCallback.EXTRA_DRM_INTRO_URL, introUrl)
-                },
+            if (variant.bitrate >= MIN_HIGH_BITRATE_KBPS || pathLabel != "play_assets") {
+                return finalizeWidevineStream(
+                    song = song,
+                    variant = variant,
+                    workDir = workDir,
+                    loggedIn = loggedIn,
+                    triggerDrmPreacquire = true,
+                    pathLabel = pathLabel,
+                )
+            }
+            if (lowerTierFallback == null) lowerTierFallback = pathLabel to variant
+        }
+        lowerTierFallback?.let { (pathLabel, variant) ->
+            return finalizeWidevineStream(
+                song = song,
+                variant = variant,
+                workDir = workDir,
+                loggedIn = loggedIn,
+                triggerDrmPreacquire = true,
+                pathLabel = pathLabel,
             )
         }
         // 整曲这条路不通：退回片段，并明确标出来
         AppLog.w(TAG, "没有可用的整曲清单，退回试听: ${song.name}")
         return applePreviewStream(applePreviewUrl(cookie, song))
+    }
+
+    /**
+     * 可见列表超轻量预备：仅处理目录里已自带 `apple_hls` 的曲目，只从静态 CDN 拉取
+     * `master.m3u8` + `variant256.m3u8` + `init.mp4`（单曲 ~4KB），落盘重写后返回
+     * [PlayableStream] 供 [com.github.mytv.music.aggregate.SourceResolver] 缓存复用。
+     *
+     * 严格红线：
+     * - 0 次 `amp-api` 请求（不带 `apple_hls` 或老资产直接跳过，绝不调用 `/v1/play/assets`）；
+     * - 0 次 Widevine DRM 授权请求；
+     * - 0 字节音频分片下载；
+     * - 仅接受 256k Widevine 整曲，绝不预备试听或低档流。
+     */
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    internal suspend fun warmManifest(song: Song, workDir: File): PlayableStream? {
+        val master = song.extra[EXTRA_APPLE_HLS]?.takeIf { it.isNotBlank() } ?: return null
+        if (song.id.isBlank() || song.id in fairPlayOnlyEnhancedIds) return null
+        return when (val lookup = appleHlsVariant(master, songKey = "", requireHighBitrate = true)) {
+            is VariantLookup.Found -> finalizeWidevineStream(
+                song = song,
+                variant = lookup.variant,
+                workDir = workDir,
+                loggedIn = false,
+                triggerDrmPreacquire = false,
+                pathLabel = "list_warm",
+            )
+            VariantLookup.NoWidevineHighBitrate -> {
+                // 确认无 256k Widevine 时记账：真正冷点时即可零等待直走 /v1/play/assets；取消/断网不拉黑
+                fairPlayOnlyEnhancedIds[song.id] = true
+                null
+            }
+            VariantLookup.NetworkError -> null
+        }
+    }
+
+    /**
+     * 拿到媒体清单与 Widevine PSSH 后：
+     * 1. 若允许预授权，在下载 `init.mp4` 之前立刻并行触发 [preacquireDrm]，把 `init.mp4`（80ms）与
+     *    首段音频拉取完全折叠进 330ms DRM 授权 RTT 内部；
+     * 2. 双 key 清单起播 t=0 需要的是第一把 key（默认预取 key），单 key 清单即唯一 PSSH；
+     * 3. 原子写入本地清单与改好 kid 的 init 段并返回整曲 [PlayableStream]。
+     */
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    private suspend fun finalizeWidevineStream(
+        song: Song,
+        variant: AppleHlsVariant,
+        workDir: File,
+        loggedIn: Boolean,
+        triggerDrmPreacquire: Boolean,
+        pathLabel: String,
+    ): PlayableStream {
+        if (triggerDrmPreacquire && loggedIn && song.id.isNotBlank()) {
+            val startupPssh = AppleHlsManifest.widevineKeyUris(variant.playlistBody).firstOrNull() ?: variant.pssh
+            preacquireDrm(song.key, song.id, startupPssh)
+        }
+        val (url, introUrl) = appleLocalPlaylists(song, variant, workDir)
+        if (pathLabel != "list_warm") {
+            PlaybackLatencyTracer.markResolveDone(song.key, path = pathLabel, cacheHit = false)
+        }
+        AppLog.i(TAG, "整曲就绪[$pathLabel] ${song.name} ${variant.bitrate}kbps 开头段=${introUrl != null} ${variant.playlistUrl.take(100)}")
+        return PlayableStream(
+            url = url,
+            ext = "m4a",
+            bitrate = variant.bitrate,
+            level = variant.quality.id,
+            extra = buildMap {
+                put(AppleWidevineDrmCallback.EXTRA_DRM_SCHEME, AppleWidevineDrmCallback.DRM_SCHEME_WIDEVINE)
+                put(AppleWidevineDrmCallback.EXTRA_DRM_PSSH, variant.pssh)
+                put(AppleWidevineDrmCallback.EXTRA_DRM_ADAM_ID, song.id)
+                if (introUrl != null) put(AppleWidevineDrmCallback.EXTRA_DRM_INTRO_URL, introUrl)
+            },
+        )
     }
 
     /**
@@ -197,17 +332,62 @@ class AppleProvider : BaseNativeProvider(APPLE_INFO) {
         // ERROR_DRM_NO_LICENSE（真机 6006）。每个样本条目归清单里对应那把 key，分别改写。
         val patched = appleLocalInitSegment(song, rewritten, workDir) ?: rewritten
         val split = AppleHlsRewrite.splitAtSecondKeyBlock(patched)
-        fun write(name: String, body: String): String? = runCatching {
-            val file = File(workDir, name)
-            file.writeText(body)
-            android.net.Uri.fromFile(file).toString()
-        }.getOrNull()
-        val main = write("apple-${song.id}.m3u8", split.main) ?: run {
-            AppLog.w(TAG, "本地清单写失败，用原地址")
-            return variant.playlistUrl to null
+        return withContext(Dispatchers.IO) {
+            fun write(name: String, body: String): String? = runCatching {
+                val file = File(workDir, name)
+                writeAtomically(file, body.toByteArray(Charsets.UTF_8))
+                fileUriOf(file)
+            }.getOrNull()
+            val main = write("apple-${song.id}.m3u8", split.main) ?: run {
+                AppLog.w(TAG, "本地清单写失败，用原地址")
+                return@withContext variant.playlistUrl to null
+            }
+            val intro = split.intro?.let { write("apple-${song.id}-intro.m3u8", it) }
+            trimStaleLocalArtifacts(workDir, protectSongId = song.id)
+            main to intro
         }
-        val intro = split.intro?.let { write("apple-${song.id}-intro.m3u8", it) }
-        return main to intro
+    }
+
+    /** 原子落盘，避免并发预取与播放器读到半截清单或半截 init 段。 */
+    private fun writeAtomically(target: File, bytes: ByteArray) {
+        target.parentFile?.mkdirs()
+        val tmp = File(target.parentFile, "${target.name}.tmp.${Thread.currentThread().id}.${System.nanoTime()}")
+        try {
+            tmp.writeBytes(bytes)
+            if (!tmp.renameTo(target)) {
+                target.writeBytes(bytes)
+                tmp.delete()
+            }
+        } catch (e: Throwable) {
+            tmp.delete()
+            throw e
+        }
+    }
+
+    /**
+     * 按曲目 ID 整组清理 cacheDir 内过旧的 Apple 本地产物（`.m3u8` / `-intro.m3u8` / `-init.mp4`），
+     * 绝不拆散删除单文件（防止先删 `-init.mp4` 留下失效 `.m3u8`）。
+     */
+    private fun trimStaleLocalArtifacts(workDir: File, protectSongId: String) {
+        val files = workDir.listFiles { file ->
+            val name = file.name
+            name.startsWith("apple-") && (name.endsWith(".m3u8") || name.endsWith("-init.mp4"))
+        } ?: return
+        val grouped = files.groupBy { file ->
+            val body = file.name.removePrefix("apple-")
+            when {
+                body.endsWith("-intro.m3u8") -> body.removeSuffix("-intro.m3u8")
+                body.endsWith("-init.mp4") -> body.removeSuffix("-init.mp4")
+                body.endsWith(".m3u8") -> body.removeSuffix(".m3u8")
+                else -> body
+            }
+        }
+        if (grouped.size <= MAX_LOCAL_APPLE_TRACKS) return
+        grouped.entries
+            .filter { it.key != protectSongId }
+            .sortedBy { entry -> entry.value.maxOfOrNull { it.lastModified() } ?: 0L }
+            .take((grouped.size - TRIM_TARGET_APPLE_TRACKS).coerceAtLeast(0))
+            .forEach { entry -> entry.value.forEach { runCatching { it.delete() } } }
     }
 
     /**
@@ -233,6 +413,7 @@ class AppleProvider : BaseNativeProvider(APPLE_INFO) {
         val mapLine = playlist.lineSequence().firstOrNull { it.startsWith("#EXT-X-MAP") } ?: return null
         val uri = MAP_URI.find(mapLine)?.groupValues?.getOrNull(1) ?: return null
         val range = MAP_RANGE.find(mapLine)
+        val initStart = System.nanoTime()
         val initBytes = runCatching {
             val offset = range?.groupValues?.getOrNull(2)?.toLongOrNull() ?: 0L
             val length = range?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
@@ -247,13 +428,17 @@ class AppleProvider : BaseNativeProvider(APPLE_INFO) {
             return null
         }
         val patchedInit = AppleHlsRewrite.patchInitSegmentKids(initBytes, kids)
-        val file = runCatching {
-            val f = File(workDir, "apple-${song.id}-init.mp4")
-            f.writeBytes(patchedInit)
-            f
-        }.getOrNull() ?: return null
-        val localUri = android.net.Uri.fromFile(file).toString()
-        AppLog.i(TAG, "init 段 kid 已改写：${kids.joinToString(" / ") { it.joinToString("") { b -> "%02x".format(b.toInt() and 0xFF) } }}")
+        val file = withContext(Dispatchers.IO) {
+            runCatching {
+                val f = File(workDir, "apple-${song.id}-init.mp4")
+                writeAtomically(f, patchedInit)
+                f
+            }.getOrNull()
+        } ?: return null
+        val initMs = (System.nanoTime() - initStart) / 1_000_000L
+        PlaybackLatencyTracer.markResolveStage(song.key, "init", initMs)
+        val localUri = fileUriOf(file)
+        AppLog.i(TAG, "init 段 kid 已改写(${initMs}ms)：${kids.joinToString(" / ") { it.joinToString("") { b -> "%02x".format(b.toInt() and 0xFF) } }}")
         // 本地文件本身就是完整的 init 段，BYTERANGE 必须去掉
         return playlist.lineSequence().joinToString("\n") { line ->
             if (line.startsWith("#EXT-X-MAP")) "#EXT-X-MAP:URI=\"$localUri\"" else line
@@ -274,6 +459,7 @@ class AppleProvider : BaseNativeProvider(APPLE_INFO) {
      */
     private suspend fun applePlaybackAsset(cookie: String, song: Song): String? {
         if (song.id.isBlank() || mediaUserToken(cookie).isBlank()) return null
+        val started = System.nanoTime()
         val body = runCatching {
             ampGet(
                 cookie,
@@ -289,10 +475,12 @@ class AppleProvider : BaseNativeProvider(APPLE_INFO) {
         }.onFailure {
             AppLog.w(TAG, "play/assets 失败 adamId=${song.id}: ${it.message?.take(100)}")
         }.getOrNull() ?: return null
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000L
+        PlaybackLatencyTracer.markResolveStage(song.key, "play_assets", elapsedMs)
         val url = runCatching {
             json.decodeFromString<ApplePlayAssetsResponse>(body).results.assets.firstOrNull()?.url.orEmpty()
         }.getOrNull().orEmpty()
-        if (url.isNotBlank()) AppLog.d(TAG, "play/assets ${song.name} ${url.take(100)}")
+        if (url.isNotBlank()) AppLog.d(TAG, "play/assets ${song.name} ${elapsedMs}ms ${url.take(100)}")
         return url.takeIf { it.isNotBlank() }
     }
 
@@ -310,36 +498,73 @@ class AppleProvider : BaseNativeProvider(APPLE_INFO) {
         return resource?.attributes?.extendedAssetUrls?.enhancedHls?.takeIf { it.isNotBlank() }
     }
 
+    private sealed class VariantLookup {
+        data class Found(val variant: AppleHlsVariant) : VariantLookup()
+        data object NoWidevineHighBitrate : VariantLookup()
+        data object NetworkError : VariantLookup()
+    }
+
     /**
      * 主清单 + 档位媒体清单各一次请求，选出可用档位并取出 Widevine PSSH。
-     *
-     * 变体地址是相对引用，必须**拿主清单自己的 URL 去 resolve**——主清单长这样：
-     * `.../52/597d52ca-…/P1511502822_lossless.m3u8`，父目录是那串 UUID。要是先
-     * `substringBeforeLast('/')` 再 resolve，等于拿 `.../52/597d52ca-…` 当基址，
-     * 它只是个路径段不是目录，最后一段会被换掉，拼出 `.../52/P1511502822_…`
-     * 少一层直接 404。（踩过：手工用字符串拼接是对的，代码用 URI.resolve 是错的，
-     * 两边指向不同 URL，而 runCatching 把 404 吞了，症状就是整曲永远退化成试听。）
+     * [requireHighBitrate] 为 true 时仅接受 `audio-stereo-256`（≥200kbps），保证不会偷偷降级。
+     * 绝不吞掉 [CancellationException]，并严格区分「网络错误」与「清单确认无 256k Widevine」。
      */
-    private suspend fun appleHlsVariant(masterUrl: String): AppleHlsVariant? {
-        val master = runCatching { NativeHttp.get(masterUrl, userAgent = APPLE_WEB_UA) }.getOrNull() ?: return null
-        val baseUri = runCatching { java.net.URI(masterUrl) }.getOrNull() ?: return null
-        val variants = AppleHlsManifest.variants(master).sortedBy { AppleHlsManifest.AUDIO_GROUPS.indexOf(it.group) }
+    private suspend fun appleHlsVariant(
+        masterUrl: String,
+        songKey: String = "",
+        requireHighBitrate: Boolean = false,
+    ): VariantLookup {
+        val masterStart = System.nanoTime()
+        val master = try {
+            NativeHttp.get(masterUrl, userAgent = APPLE_WEB_UA)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            return VariantLookup.NetworkError
+        }
+        if (songKey.isNotBlank()) {
+            PlaybackLatencyTracer.markResolveStage(songKey, "master", (System.nanoTime() - masterStart) / 1_000_000L)
+        }
+        val baseUri = runCatching { java.net.URI(masterUrl) }.getOrNull() ?: return VariantLookup.NoWidevineHighBitrate
+        val variants = AppleHlsManifest.variants(master)
+            .sortedBy { AppleHlsManifest.AUDIO_GROUPS.indexOf(it.group) }
+            .let { list ->
+                if (requireHighBitrate) {
+                    list.filter { it.group == "audio-stereo-256" || it.bitrateKbps >= MIN_HIGH_BITRATE_KBPS }
+                } else {
+                    list
+                }
+            }
+        var hadNetworkFailure = false
         for (variant in variants) {
             val playlistUrl = runCatching { baseUri.resolve(variant.uri)?.toString() }.getOrNull() ?: continue
-            val media = runCatching { NativeHttp.get(playlistUrl, userAgent = APPLE_WEB_UA) }.getOrNull() ?: continue
+            val mediaStart = System.nanoTime()
+            val media = try {
+                NativeHttp.get(playlistUrl, userAgent = APPLE_WEB_UA)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                hadNetworkFailure = true
+                continue
+            }
             val pssh = AppleHlsManifest.widevinePssh(media) ?: continue
-            return AppleHlsVariant(
-                playlistUrl = playlistUrl,
-                playlistBody = media,
-                pssh = pssh,
-                bitrate = variant.bitrateKbps,
-                quality = appleAudioQuality(variant.group, variant.bitrateKbps),
+            if (songKey.isNotBlank()) {
+                PlaybackLatencyTracer.markResolveStage(songKey, "media", (System.nanoTime() - mediaStart) / 1_000_000L)
+            }
+            return VariantLookup.Found(
+                AppleHlsVariant(
+                    playlistUrl = playlistUrl,
+                    playlistBody = media,
+                    pssh = pssh,
+                    bitrate = variant.bitrateKbps,
+                    quality = appleAudioQuality(variant.group, variant.bitrateKbps),
+                ),
             )
         }
         // 全落空要留痕：老资产（HLSMusic211 一代）可能压根没有 Widevine key，或档位组名
         // 不在白名单里——没有这条只能对着"退回试听"四个字猜
-        AppLog.w(TAG, "整曲档位全试完没拿到 PSSH: groups=${variants.joinToString { it.group }}")
-        return null
+        AppLog.w(TAG, "整曲档位全试完没拿到 PSSH: require256=$requireHighBitrate networkErr=$hadNetworkFailure groups=${variants.joinToString { it.group }}")
+        return if (hadNetworkFailure) VariantLookup.NetworkError else VariantLookup.NoWidevineHighBitrate
     }
 
     private data class AppleHlsVariant(
@@ -812,7 +1037,7 @@ class AppleProvider : BaseNativeProvider(APPLE_INFO) {
         val query = if (params.isEmpty()) "" else "?" + encodeParams(params)
         return ampGetRaw(
             cookie,
-            if (uri.startsWith("/")) "$AMP_API$uri$query" else "$uri$query",
+            if (uri.startsWith("/")) "$ampApiBase$uri$query" else "$uri$query",
             mediaTokenHeader,
         )
     }
@@ -822,7 +1047,7 @@ class AppleProvider : BaseNativeProvider(APPLE_INFO) {
         uri: String,
         mediaTokenHeader: Boolean = false,
     ): String {
-        val full = if (uri.startsWith("/")) "$AMP_API$uri" else uri
+        val full = if (uri.startsWith("/")) "$ampApiBase$uri" else uri
         val mediaToken = mediaUserToken(cookie)
         val cookieHeader = mediaToken.takeIf { it.isNotBlank() }?.let { "media-user-token=$it" }.orEmpty()
         val userToken = parseCookieParts(cookie)["token"]?.takeIf { it.isNotBlank() }
@@ -1030,27 +1255,27 @@ class AppleProvider : BaseNativeProvider(APPLE_INFO) {
         val id: String get() = "$feed:$media:$storefront"
     }
 
-    private companion object {
+    internal companion object {
         private const val TAG = "AppleProvider"
-        const val APPLE_HOME = "https://music.apple.com"
+        private const val APPLE_HOME = "https://music.apple.com"
         /** 歌单曲目分页的每页大小；Apple 的参数上限就是 300，301 会被直接拒掉。 */
-        const val APPLE_TRACK_PAGE = 300
+        private const val APPLE_TRACK_PAGE = 300
 
         /** 只为拿入口 JS 包名用的轻量首页，2.7KB；[APPLE_HOME] 的 HTML 有 2MB。 */
-        const val APPLE_BETA_HOME = "https://beta.music.apple.com/"
-        const val AMP_API = "https://amp-api.music.apple.com"
-        const val APPLE_WEB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-        val APPLE_UNAUTHORIZED = Regex("""HTTP 40[13]\b""")
+        private const val APPLE_BETA_HOME = "https://beta.music.apple.com/"
+        internal const val AMP_API = "https://amp-api.music.apple.com"
+        private const val APPLE_WEB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+        private val APPLE_UNAUTHORIZED = Regex("""HTTP 40[13]\b""")
 
         /**
          * 歌词子资源的两个端点。中文等语言 `syllable-lyrics` 给逐词歌词，
          * 其他语言 `lyrics` 更全；两个都试，谁先给非空 TTML 用谁。
          */
-        val APPLE_LYRIC_ENDPOINTS = listOf("syllable-lyrics", "lyrics")
+        private val APPLE_LYRIC_ENDPOINTS = listOf("syllable-lyrics", "lyrics")
 
         /** 榜单 feed 的缓存时长。榜单一天一更，这个粒度看不出差别，但能省掉同页三次重复请求。 */
-        const val CHART_CACHE_MS = 5 * 60 * 1000L
-        val APPLE_STOREFRONTS = listOf(
+        private const val CHART_CACHE_MS = 5 * 60 * 1000L
+        private val APPLE_STOREFRONTS = listOf(
             "cn" to "中国内地",
             "hk" to "中国香港",
             "tw" to "中国台湾",
@@ -1060,7 +1285,7 @@ class AppleProvider : BaseNativeProvider(APPLE_INFO) {
             "gb" to "英国",
             "sg" to "新加坡",
         )
-        val APPLE_CATEGORIES = listOf(
+        private val APPLE_CATEGORIES = listOf(
             "1526756058" to "热门",
             "1479949880" to "C-Pop",
             "1019400042" to "国语流行",
@@ -1092,8 +1317,12 @@ class AppleProvider : BaseNativeProvider(APPLE_INFO) {
             "989010186" to "亲子",
         )
 
-        /** [Song.extra] 里整曲主清单的键，只有 AppleProvider 自己用。 */
-        const val EXTRA_APPLE_HLS = "apple_hls"
+        /** [Song.extra] 里整曲主清单的键，只有 AppleProvider 与列表预备共用。 */
+        internal const val EXTRA_APPLE_HLS = "apple_hls"
+        private const val MIN_HIGH_BITRATE_KBPS = 200
+        private const val MAX_FAIRPLAY_ONLY_MEMORY = 256
+        private const val MAX_LOCAL_APPLE_TRACKS = 40
+        private const val TRIM_TARGET_APPLE_TRACKS = 28
     }
 }
 

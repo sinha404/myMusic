@@ -14,8 +14,8 @@ import java.util.Locale
  * 别往里放 Cookie、token 这类凭证，[redact] 会把常见的几种抹掉，但新的敏感字段要自己注意。
  */
 object AppLog {
-    /** 这些 tag 同时写到 logcat，方便 `adb logcat -s` 直接盯自定义音源的整条链路。 */
-    private val LOGCAT_TAGS = setOf("LxSources", "SourceResolver", "Player")
+    /** 这些 tag 同时写到 logcat，方便 `adb logcat -s` 直接盯自定义音源与起播耗时链路。 */
+    private val LOGCAT_TAGS = setOf("LxSources", "SourceResolver", "Player", "PlaybackPerf")
 
     private const val MAX_ENTRIES = 800
     private const val MAX_MESSAGE = 2_000

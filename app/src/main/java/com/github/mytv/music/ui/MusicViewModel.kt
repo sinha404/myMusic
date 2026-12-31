@@ -210,10 +210,15 @@ import com.github.mytv.music.lyricon.LyriconTrackInput
 import com.github.mytv.music.superlyric.SuperLyricLoader
 import com.github.mytv.music.superlyric.SuperLyricSink
 import com.github.mytv.music.superlyric.SuperLyricTrackInput
+import com.github.mytv.music.data.native.AppleHlsManifest
 import com.github.mytv.music.playback.ActualAudioFormat
+import com.github.mytv.music.playback.ApplePlaybackPreloader
 import com.github.mytv.music.playback.BackgroundFocus
 import com.github.mytv.music.playback.AppleWidevineDrmCallback
+import com.github.mytv.music.playback.PlaybackLatencyTracer
+import com.github.mytv.music.playback.QueuePrefetcher
 import com.github.mytv.music.playback.SpotifyWidevineDrmCallback
+import com.github.mytv.music.playback.VisibleListWarmer
 import com.github.mytv.music.playback.AudioFormatStatus
 import com.github.mytv.music.playback.CrossfadeHandoff
 import com.github.mytv.music.playback.CrossfadeStatus
@@ -633,15 +638,45 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             scheduleQualityNetworkCheck()
     }
 
-    /** 交叉淡化：已经提前解析过的下一首（下标 + 曲目 id），同一首不重复解析。 */
-    private var prefetchIndex = -1
-    private var prefetchKey = ""
-    /** 上一次解析的时间：失败后隔几秒再试，别每轮进度都重来一遍。 */
-    private var prefetchAt = 0L
-    /** 正在跑的预解析任务：洛雪慢的时候解析要十几秒，别每 4 秒再叠一个并发请求上去。 */
-    private var prefetchJob: Job? = null
     /** 在途预取的代次；网络/音质/队列尾部变化时作废，晚到的旧结果不能写回。 */
     private val prefetchRevision = PrefetchRevision()
+    /** 前台点歌 / 切歌解析计数：>0 时后台可见列表轻量预备自动让路，不争抢起播关键路径。 */
+    private val foregroundResolvingCount = java.util.concurrent.atomic.AtomicInteger(0)
+    /**
+     * 普通队列相邻曲目预取协调器（与交叉淡化开关彻底解耦）：当前曲目稳定播放后，
+     * 串行预备「下一首 → 上一首」的地址、Widevine 预授权与 ≤192KB 内存首段。
+     */
+    private val queuePrefetcher by lazy {
+        QueuePrefetcher(
+            scope = viewModelScope,
+            revision = prefetchRevision,
+            onRetainKeys = { keepKeys -> ApplePlaybackPreloader.retainOnly(keepKeys) },
+            prepareTarget = { target, snapshot -> prepareAdjacentQueueTarget(target, snapshot) },
+        )
+    }
+    /** Apple 可见列表超轻量预备（停稳 400ms、前 5 首、≤12 首/分钟、仅静态清单/init，0 音频 0 DRM）。 */
+    private val visibleListWarmer by lazy {
+        VisibleListWarmer(
+            scope = viewModelScope,
+            isEnabled = {
+                AppleWidevineDrmCallback.hasMediaUserToken(cookieFor("apple")) &&
+                    effectiveAudioQuality() == AudioQuality.Auto &&
+                    "apple" in settingsState.value.aggregation.enabledProviders
+            },
+            isForegroundBusy = { foregroundResolvingCount.get() > 0 },
+            isAlreadyCached = { song -> resolver.isCached(TrackSource("apple", providerName("apple"), song)) },
+            onAppleListEntered = { AppleWidevineDrmCallback.warmUpConnection() },
+            warmSong = { song ->
+                val stream = app.repository.warmAppleManifest(song, app.cacheDir)
+                if (stream != null) {
+                    resolver.seedCachedStream(TrackSource("apple", providerName("apple"), song), stream)
+                    true
+                } else {
+                    false
+                }
+            },
+        )
+    }
     /** 已经交给离线分析的下一首，别每 100ms 重复请求。 */
     private var analysisRequested = ""
     /** 当前这首也要分析：第一首的接法同样需要它。 */
@@ -1403,6 +1438,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 error = error,
                 loadedAt = System.currentTimeMillis(),
             )
+            if (target.id == "apple") {
+                visibleListWarmer.onSongsVisible(hot + featuredSongs)
+            }
         }
     }
 
@@ -1867,9 +1905,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         val items = queued.map(::mediaItem)
         if (removals.isNotEmpty()) {
             // 旧的异步预解析不能写进换过的尾部；再用原下标倒序删，手动入队的歌原样保留。
-            prefetchJob?.cancel()
-            prefetchRevision.invalidate()
-            prefetchIndex = -1
+            queuePrefetcher.invalidate()
             removals.forEach { index ->
                 val id = state.canonicalQueue[index].id
                 resolvedSources.remove(id)
@@ -1879,6 +1915,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         player.addMediaItems(items)
         removals.sortedDescending().forEach { player.removeMediaItem(it) }
         base.update { it.copy(queue = kept.map(state.queue::get) + queued, canonicalQueue = kept.map(state.canonicalQueue::get) + tracks) }
+        scheduleQueuePrefetch(player)
         return true
     }
 
@@ -2627,7 +2664,12 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             pages + (key to next)
         }
         val next = updated ?: return
-        if (_collection.value.key == key) _collection.value = next
+        if (_collection.value.key == key) {
+            _collection.value = next
+            if (next.source == "apple" && !next.loading && next.songs.isNotEmpty()) {
+                visibleListWarmer.onSongsVisible(next.songs)
+            }
+        }
     }
 
     /**
@@ -2638,6 +2680,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         val cached = _collectionPages.value[key]
         if (cached != null) {
             if (_collection.value.key != key) _collection.value = cached
+            if (cached.source == "apple" && cached.songs.isNotEmpty()) {
+                visibleListWarmer.onSongsVisible(cached.songs)
+            }
             return
         }
         val parsed = parseCollectionKey(key)
@@ -3198,6 +3243,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             queue = base.value.queue + queued,
             canonicalQueue = base.value.canonicalQueue + tracks,
         )
+        scheduleQueuePrefetch(player)
         message("已加入播放队列：${tracks.size} 首")
     }
 
@@ -3586,6 +3632,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                                     hasMore = update.hasMore,
                                 )
                             }
+                            visibleListWarmer.onSongsVisible(
+                                update.groups.mapNotNull { group -> group.sources.firstOrNull { it.providerId == "apple" }?.song },
+                            )
                         }
                         is SearchUpdate.Completed -> {
                             val states = _search.value.providerStates.values
@@ -3606,6 +3655,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                                     loading = false,
                                 )
                             }
+                            visibleListWarmer.onSongsVisible(
+                                update.groups.mapNotNull { group -> group.sources.firstOrNull { it.providerId == "apple" }?.song },
+                            )
                         }
                     }
                 }
@@ -6057,6 +6109,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 base.value.queue.isEmpty() && player.mediaItemCount == 0
         ))
         if (!canStart() || !player.isCommandAvailable(Player.COMMAND_CHANGE_MEDIA_ITEMS)) return false
+        visibleListWarmer.cancel()
+        queuePrefetcher.invalidate()
         resetQualitySession()
         // 队列里已经有这首就照队列给的顺序放（newQueue 已把起点轮转过），从它的位置起播；不在就排到最前面
         val ordered = (if (queue.any { it.id == track.id }) queue else listOf(track) + queue).distinctBy { it.id }
@@ -6069,35 +6123,44 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         var startSkipNotice = ""
         var skipped = 0
         var firstFailure: Pair<String, String>? = null
-        while (local == null) {
-            // 用户点名的平台只对点中的这首有效，顺延到后面的歌按正常换源规则走
-            val result = resolvePlayable(target, pinnedProvider.takeIf { target.id == track.id })
-            // 不让解析较慢的旧点播覆盖后来选中的队列，或清空后重新起播。
-            currentCoroutineContext().ensureActive()
-            if (!canStart() || !player.isCommandAvailable(Player.COMMAND_CHANGE_MEDIA_ITEMS)) return false
-            playableTrack = result.track
-            ready = result.resolution as? Resolution.Ready
-            if (ready != null) break
-            val reason = noSourceMessage(playableTrack, result.resolution)
-            val (firstReason, firstLink) = firstFailure
-                ?: (reason to (result.resolution as? Resolution.None)?.deepLink.orEmpty()).also { firstFailure = it }
-            skipped++
-            // 「播放全部」碰上第一首全源失败：和放到一半遇到放不了的歌一样，提示原因并从下一首起播，
-            // 不能整份队列都不装、停在提示条上不动（#138）。只有这一首、或者连着
-            // MAX_UNPLAYABLE_SKIPS 首都不行（多半是断网或账号问题）才停下，给「在平台打开」
-            if (startIndex + 1 >= ordered.size || skipped >= MAX_UNPLAYABLE_SKIPS) {
-                base.value = base.value.copy(
-                    playbackNotice = if (skipped > 1) "连续 $skipped 首都没有可用音源：$firstReason" else firstReason,
-                    deepLink = firstLink,
-                )
-                return false
+        var traceKey = target.sources.firstOrNull()?.song?.key.orEmpty()
+        if (traceKey.isNotBlank()) PlaybackLatencyTracer.begin(traceKey, PlaybackLatencyTracer.TriggerMode.ColdTap)
+        foregroundResolvingCount.incrementAndGet()
+        try {
+            while (local == null) {
+                // 用户点名的平台只对点中的这首有效，顺延到后面的歌按正常换源规则走
+                val result = resolvePlayable(target, pinnedProvider.takeIf { target.id == track.id })
+                // 不让解析较慢的旧点播覆盖后来选中的队列，或清空后重新起播。
+                currentCoroutineContext().ensureActive()
+                if (!canStart() || !player.isCommandAvailable(Player.COMMAND_CHANGE_MEDIA_ITEMS)) return false
+                playableTrack = result.track
+                ready = result.resolution as? Resolution.Ready
+                if (ready != null) break
+                val reason = noSourceMessage(playableTrack, result.resolution)
+                val (firstReason, firstLink) = firstFailure
+                    ?: (reason to (result.resolution as? Resolution.None)?.deepLink.orEmpty()).also { firstFailure = it }
+                skipped++
+                // 「播放全部」碰上第一首全源失败：和放到一半遇到放不了的歌一样，提示原因并从下一首起播，
+                // 不能整份队列都不装、停在提示条上不动（#138）。只有这一首、或者连着
+                // MAX_UNPLAYABLE_SKIPS 首都不行（多半是断网或账号问题）才停下，给「在平台打开」
+                if (startIndex + 1 >= ordered.size || skipped >= MAX_UNPLAYABLE_SKIPS) {
+                    base.value = base.value.copy(
+                        playbackNotice = if (skipped > 1) "连续 $skipped 首都没有可用音源：$firstReason" else firstReason,
+                        deepLink = firstLink,
+                    )
+                    return false
+                }
+                AppLog.w("Player", "起播跳过《${target.title}》：$reason")
+                if (startSkipNotice.isEmpty()) startSkipNotice = "已跳过《${target.title}》：$reason"
+                startIndex++
+                target = ordered[startIndex]
+                playableTrack = target
+                local = localFileFor(target)
+                traceKey = target.sources.firstOrNull()?.song?.key.orEmpty()
+                if (traceKey.isNotBlank()) PlaybackLatencyTracer.begin(traceKey, PlaybackLatencyTracer.TriggerMode.ColdTap)
             }
-            AppLog.w("Player", "起播跳过《${target.title}》：$reason")
-            if (startSkipNotice.isEmpty()) startSkipNotice = "已跳过《${target.title}》：$reason"
-            startIndex++
-            target = ordered[startIndex]
-            playableTrack = target
-            local = localFileFor(target)
+        } finally {
+            foregroundResolvingCount.decrementAndGet()
         }
         val pinned = pinnedProvider.takeIf { target.id == track.id }
         if (pinned != null) pinnedProviders[playableTrack.id] = pinned
@@ -6107,6 +6170,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             target.sources.first().song,
             source.song.copy(url = if (local != null) local.second else ready!!.url),
         )
+        if (traceKey.isNotBlank() && resolvedSong.key != traceKey) {
+            PlaybackLatencyTracer.rebindKey(traceKey, resolvedSong.key)
+        }
         val canonicalQueue = ordered.map { if (it.id == target.id) playableTrack else it }
         val queueSongs = canonicalQueue.map { item ->
             if (item.id == playableTrack.id) resolvedSong else preferredSong(item)
@@ -7007,13 +7073,17 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private fun navigate(player: MediaController, forward: Boolean): Boolean {
         if (player.mediaItemCount == 0) return false
         val target = if (forward) player.nextMediaItemIndex else player.previousMediaItemIndex
+        val mode = if (forward) PlaybackLatencyTracer.TriggerMode.NextSwitch else PlaybackLatencyTracer.TriggerMode.PrevSwitch
         if (target != C.INDEX_UNSET) {
+            base.value.queue.getOrNull(target)?.let { PlaybackLatencyTracer.begin(it.key, mode) }
             if (forward) player.seekToNextMediaItem() else player.seekToPreviousMediaItem()
             return true
         }
         // 到队列末尾时 Media3 的 seekToNextMediaItem 会静默不切；循环开着就按下标跳到另一头兜底
         if (base.value.repeat == RepeatMode.Off) return false
-        player.seekTo(if (forward) 0 else player.mediaItemCount - 1, 0)
+        val wrapped = if (forward) 0 else player.mediaItemCount - 1
+        base.value.queue.getOrNull(wrapped)?.let { PlaybackLatencyTracer.begin(it.key, mode) }
+        player.seekTo(wrapped, 0)
         return true
     }
 
@@ -7057,6 +7127,10 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             else -> return
         }
         persistCursor()
+        if (live) {
+            queuePrefetcher.invalidate()
+            scheduleQueuePrefetch(player)
+        }
     }
 
     fun seek(position: Long) {
@@ -7084,6 +7158,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
         val player = controller ?: return
         base.value.current?.let { PlayReportHub.userAction(it.source, PlayEndReason.ChangeQueue) }
+        base.value.queue.getOrNull(index)?.let {
+            PlaybackLatencyTracer.begin(it.key, PlaybackLatencyTracer.TriggerMode.QueueJump)
+        }
         player.seekTo(index, 0)
         player.play()
     }
@@ -7131,6 +7208,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         // 手动排过的推荐，之后切推荐来源也不能删掉它（同 editPlayNext）
         aggregateActiveFeed?.let { feed -> feed.manualTrackIds += state.canonicalQueue[at].id }
         base.update { it.copy(queue = state.queue.moved(at, target), canonicalQueue = state.canonicalQueue.moved(at, target)) }
+        queuePrefetcher.invalidate()
+        scheduleQueuePrefetch(player)
         return true
     }
 
@@ -7282,6 +7361,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             base.update { it.copy(queue = songs, canonicalQueue = tracks) }
+            queuePrefetcher.invalidate()
+            scheduleQueuePrefetch(player)
         }
         if (!announce) return true
         val text = when {
@@ -7394,6 +7475,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         val song = preferredSong(track)
         player.addMediaItem(mediaItem(song))
         base.value = base.value.copy(queue = base.value.queue + song, canonicalQueue = base.value.canonicalQueue + track)
+        scheduleQueuePrefetch(player)
         return "已点「$title」"
     }
 
@@ -7421,6 +7503,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             queue = state.queue.toMutableList().apply { removeAt(at) },
             canonicalQueue = state.canonicalQueue.toMutableList().apply { if (at in indices) removeAt(at) },
         )
+        queuePrefetcher.invalidate()
+        scheduleQueuePrefetch(player)
         return removal
     }
 
@@ -7446,6 +7530,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 state.canonicalQueue.toMutableList().apply { add(at.coerceAtMost(size), track) }
             } ?: state.canonicalQueue,
         )
+        queuePrefetcher.invalidate()
+        scheduleQueuePrefetch(player)
     }
 
     /** 第 [hint] 位原来是 [track]；解析、换源要等一阵，期间“下一首播放”可能把它挪了位：按歌找回现在的位置，不在队列里了返回 -1。 */
@@ -7474,6 +7560,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         dormant = null
         resolvedSources.clear()
         prefetchedNotices.clear()
+        queuePrefetcher.invalidate(clearPreloads = true)
+        visibleListWarmer.cancel()
         controller?.clearMediaItems()
         controller?.stop()
         _position.value = 0
@@ -8488,7 +8576,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             extendFeedIfNeeded(index)
             if (song.url.isNotBlank()) {
                 skipNotice = null
+                PlaybackLatencyTracer.markResolveDone(song.key, path = "prefetched", cacheHit = true)
                 loadLyrics(song)
+                controller?.let(::scheduleQueuePrefetch)
                 return
             }
             if (track == null) return
@@ -8527,7 +8617,12 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
                 val pinned = pinnedProviders[track.id]
-                val result = resolvePlayable(track, pinned)
+                foregroundResolvingCount.incrementAndGet()
+                val result = try {
+                    resolvePlayable(track, pinned)
+                } finally {
+                    foregroundResolvingCount.decrementAndGet()
+                }
                 val resolution = result.resolution as? Resolution.Ready
                 if (resolution == null) {
                     // 解析期间换了整份队列：skipUnplayable 只认下标，会把新队列同一位置的歌跳掉
@@ -8606,6 +8701,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     queue = base.value.queue + queued,
                     canonicalQueue = base.value.canonicalQueue + tracks,
                 )
+                scheduleQueuePrefetch(player)
             }
         }
 
@@ -8650,6 +8746,10 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 base.value.current?.key?.let(LxSources::clearPlaybackFailures)
                 // 连续跳过只在真的放出声音后才清零：能解析出地址、格式却放不了的歌不能把计数重置掉
                 unplayableSkips = 0
+                // 当前双 key Apple 整曲起播后，在前奏期提前把正片轮换 key 预授权好，15~30s 交接零卡顿
+                base.value.current?.let(::preacquireCurrentMainKeyIfDualKey)
+                // 当前曲目就绪后再开启后台相邻预备，绝不与当前曲目抢冷启动带宽
+                controller?.let(::scheduleQueuePrefetch)
             }
         }
 
@@ -8737,6 +8837,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 failedSource?.let { resolver.invalidate(it) }
+                queued?.key?.let(ApplePlaybackPreloader::invalidateTrack)
+                queuePrefetcher.invalidateTrack(track.id)
                 val customFailed = failedSource?.song?.extra?.containsKey("lx_source_id") == true
                 if (customFailed) LxSources.reportPlaybackFailure(failedSource.song)
                 // 排除集要跨重试累积：只排除上一次失败的那个源，两个源会互相顶替、来回切个不停
@@ -8857,6 +8959,15 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 shuffle = player.shuffleModeEnabled,
                 repeat = player.repeatMode.toRepeatMode(),
             )
+            // 随机顺序 / 循环模式由服务侧异步更新 ShuffleOrder 后同步回来，在这里按真实顺序刷新相邻预备
+            if (!sleeping && events.containsAny(
+                    Player.EVENT_SHUFFLE_MODE_ENABLED_CHANGED,
+                    Player.EVENT_REPEAT_MODE_CHANGED,
+                    Player.EVENT_TIMELINE_CHANGED,
+                ) && base.value.current?.url?.isNotBlank() == true
+            ) {
+                scheduleQueuePrefetch(player)
+            }
         }
     }
 
@@ -8943,54 +9054,73 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /**
-     * 打开「切歌过渡」就提前把下一首的地址解析出来：队列里除当前这首以外通常还是空地址，
-     * 等切过去才解析就来不及了，播放器也没法把下一首预载进缓冲。
-     * 选了「不过渡」也照样解析、预载，只是不叠——整首放完由播放器直接切。
-     * 只补地址、不动播放器状态；解析失败就这一首放弃，下一首再试。
-     */
-    private fun maybePrefetchNextForCrossfade(player: Player, position: Long, duration: Long) {
-        if (!settingsState.value.crossfadeEnabled || player.repeatMode == Player.REPEAT_MODE_ONE) return
-        if (duration == C.TIME_UNSET || duration <= 0) return
-        if (duration - position <= 0) return
-        val queue = base.value.queue
-        // 「不过渡」不用挑接法，节拍分析省掉；地址和歌词照样提前准备
-        val analyzing = settingsState.value.crossfadeMode != com.github.mytv.music.data.CrossfadeMode.None.name
-        val analyzeNow = analyzing && shouldAnalyzeForAutomix(position, duration)
-        // 当前和下一首都到接歌前再分析，避免起播时两首同时整曲下载、解码抢缓冲资源。
-        val current = queue.getOrNull(player.currentMediaItemIndex)
-        if (analyzeNow && current != null && current.url.isNotBlank() && current.key != analysisCurrentRequested) {
-            analysisCurrentRequested = current.key
-            app.automixAnalyzer.request(current)
-        }
-        val nextIndex = player.nextMediaItemIndex
-        if (nextIndex == C.INDEX_UNSET || nextIndex == player.currentMediaItemIndex) return
-        val song = queue.getOrNull(nextIndex) ?: return
-        if (song.url.isNotBlank()) {
-            // 地址已就绪时，进入分析窗口就直接请求；歌词仍提前缓存。
-            if (analyzeNow && analysisRequested != song.key) {
-                analysisRequested = song.key
-                app.automixAnalyzer.request(song)
-            }
-            // 换页点比淡完早：下一首的歌词得先在缓存里
-            prefetchLyrics(song)
+    /** 外部可见列表（歌单/榜单/搜索滚动停稳后）可主动上报当前屏幕内的 Apple 曲目做超轻量预备。 */
+    fun onVisibleAppleSongs(songs: List<Song>) {
+        visibleListWarmer.onSongsVisible(songs)
+    }
+
+    /** 根据当前播放位置与随机/循环模式安排相邻曲目（下一首 → 上一首）后台预备。 */
+    private fun scheduleQueuePrefetch(player: Player) {
+        val state = base.value
+        val queue = state.queue
+        val canonical = state.canonicalQueue
+        if (queue.size <= 1 || queue.size != canonical.size) {
+            queuePrefetcher.schedule(
+                QueuePrefetcher.Plan(
+                    queueId = state.queueId,
+                    currentKey = state.current?.key.orEmpty(),
+                    targets = emptyList(),
+                ),
+            )
             return
         }
-        val track = base.value.canonicalQueue.getOrNull(nextIndex) ?: return
-        val now = android.os.SystemClock.elapsedRealtime()
-        if (prefetchIndex == nextIndex && prefetchKey == track.id) {
-            // 同一首还在解析：洛雪慢的时候要十几秒，别每 4 秒再叠一个并发请求；失败后再隔几秒重试
-            if (prefetchJob?.isActive == true) return
-            if (now - prefetchAt < PREFETCH_RETRY_MS) return
+        val currentIndex = player.currentMediaItemIndex
+        if (currentIndex !in queue.indices) return
+        val currentKey = queue[currentIndex].key
+        val pairs = QueuePrefetcher.adjacentTargets(
+            itemCount = queue.size,
+            currentIndex = currentIndex,
+            nextMediaItemIndex = player.nextMediaItemIndex,
+            previousMediaItemIndex = player.previousMediaItemIndex,
+            repeatMode = player.repeatMode,
+        )
+        val targets = pairs.mapNotNull { (role, idx) ->
+            val song = queue.getOrNull(idx) ?: return@mapNotNull null
+            val track = canonical.getOrNull(idx) ?: return@mapNotNull null
+            QueuePrefetcher.Target(
+                index = idx,
+                trackId = track.id,
+                songKey = song.key,
+                alreadyResolved = song.url.isNotBlank(),
+                role = role,
+            )
         }
-        prefetchIndex = nextIndex
-        prefetchKey = track.id
-        prefetchAt = now
-        // 聚合队列扩充会改写尾部，预解析结果要按队列代次和修订号失效。
-        val queueId = base.value.queueId
-        val revision = prefetchRevision.snapshot()
-        AppLog.i("Crossfade", "提前解析下一首 index=$nextIndex ${track.title}")
-        prefetchJob = viewModelScope.launch {
+        queuePrefetcher.schedule(
+            QueuePrefetcher.Plan(
+                queueId = state.queueId,
+                currentKey = currentKey,
+                targets = targets,
+            ),
+        )
+    }
+
+    /**
+     * 预备单首相邻曲目（下一首 / 上一首）：
+     * 1. 若尚未解析地址，走正常本地/多源解析并 `replaceMediaItem` 装进播放器；
+     * 2. 若是 Apple Widevine 整曲，同时触发 `preacquireSession`（仅开头起播 key，严控 CDM 会话数）
+     *    与 ≤192KB 内存首段预缓冲，实现点击切歌与自动连播 ≤50ms 首帧出声。
+     */
+    private suspend fun prepareAdjacentQueueTarget(target: QueuePrefetcher.Target, snapshot: Long): Boolean {
+        val state = base.value
+        val queueId = state.queueId
+        val song = state.queue.getOrNull(target.index) ?: return false
+        val track = state.canonicalQueue.getOrNull(target.index) ?: return false
+        if (song.key != target.songKey || track.id != target.trackId) return false
+        if (!prefetchRevision.isCurrent(snapshot)) return false
+
+        val resolvedSong: Song = if (song.url.isNotBlank()) {
+            song
+        } else {
             val local = localFileFor(track)
             val playable: Song
             val resolvedSource: TrackSource
@@ -9002,11 +9132,10 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 val pinned = pinnedProviders[track.id]
                 val result = resolvePlayable(track, pinned)
-                val ready = result.resolution as? Resolution.Ready ?: return@launch
+                val ready = result.resolution as? Resolution.Ready ?: return false
                 playable = ready.source.song.copy(url = ready.url)
                 resolvedSource = ready.source
                 resolvedTrack = result.track
-                // 预解析阶段只保留必要提示；自动匹配成功在切歌时不再弹浮层。
                 notice = resolvedPlaybackNotice(
                     isPreview = ready.isPreview,
                     selectedSourceFallback = if (pinned != null && ready.source.providerId != pinned) {
@@ -9017,30 +9146,105 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             currentCoroutineContext().ensureActive()
-            val playerNow = controller ?: return@launch
-            // 解析期间队列变了或已经切走：别把别的歌覆盖掉
-            if (base.value.queueId != queueId || !prefetchRevision.isCurrent(revision)) return@launch
-            if (playerNow.nextMediaItemIndex != nextIndex) return@launch
-            if (base.value.queue.getOrNull(nextIndex)?.key != song.key) return@launch
-            // 前台已经先解析出来了（手动切过去走的 resolveQueueItem）：别用这份旧结果覆盖
-            if (base.value.queue.getOrNull(nextIndex)?.url?.isNotBlank() == true) return@launch
-            val resolved = AggregateFeedMetadata.preserve(song, playable)
-            resolvedSources[resolvedTrack.id] = resolvedSource
-            prefetchedNotices[resolvedTrack.id] = notice
-            playerNow.replaceMediaItem(nextIndex, mediaItem(resolved))
-            AppLog.d("Crossfade", "预解析换入 index=$nextIndex 《${resolved.title}》${resolvedSource.providerName}")
-            // 记下实际来源：后面播放 302 换源时要排除/上报的是真正在播的那个源（比如洛雪脚本），
-            // 不是歌曲的原始平台；界面上的来源标签也靠它
-            resolvedSources[resolvedTrack.id] = resolvedSource
-            base.value = base.value.copy(
-                queue = base.value.queue.mapIndexed { i, queued -> if (i == nextIndex) resolved else queued },
-                canonicalQueue = base.value.canonicalQueue.mapIndexed { i, queued -> if (i == nextIndex) resolvedTrack else queued },
-            )
-            if (analyzeNow) {
-                analysisRequested = resolved.key
-                app.automixAnalyzer.request(resolved)
+            val playerNow = controller ?: return false
+            if (base.value.queueId != queueId || !prefetchRevision.isCurrent(snapshot)) return false
+            // 用户在预取途中已切到该曲：交给前台 resolveQueueItem 接管，避免重复 replaceMediaItem 打断起播
+            if (playerNow.currentMediaItemIndex == target.index || target.index !in 0 until playerNow.mediaItemCount) {
+                return false
             }
-            prefetchLyrics(resolved)
+            if (base.value.queue.getOrNull(target.index)?.key != song.key) return false
+            val existingNow = base.value.queue.getOrNull(target.index)
+            if (existingNow != null && existingNow.url.isNotBlank()) {
+                existingNow
+            } else {
+                val merged = AggregateFeedMetadata.preserve(song, playable)
+                resolvedSources[resolvedTrack.id] = resolvedSource
+                prefetchedNotices[resolvedTrack.id] = notice
+                playerNow.replaceMediaItem(target.index, mediaItem(merged))
+                AppLog.d("QueuePrefetch", "预解析换入(${target.role}) index=${target.index} 《${merged.title}》${resolvedSource.providerName}")
+                base.value = base.value.copy(
+                    queue = base.value.queue.mapIndexed { i, queued -> if (i == target.index) merged else queued },
+                    canonicalQueue = base.value.canonicalQueue.mapIndexed { i, queued -> if (i == target.index) resolvedTrack else queued },
+                )
+                merged
+            }
+        }
+
+        if (!prefetchRevision.isCurrent(snapshot) || base.value.queueId != queueId) return false
+        warmAppleAdjacentPlayback(resolvedSong)
+        if (target.role == QueuePrefetcher.Role.Next && settingsState.value.crossfadeEnabled) {
+            prefetchLyrics(resolvedSong)
+        }
+        return true
+    }
+
+    /** 为相邻 Apple Widevine 整曲完成 DRM 预授权（仅起播首 key）与 ≤192KB 纯内存首段预缓冲。 */
+    private suspend fun warmAppleAdjacentPlayback(song: Song) {
+        if (song.extra[AppleWidevineDrmCallback.EXTRA_DRM_SCHEME] != AppleWidevineDrmCallback.DRM_SCHEME_WIDEVINE) return
+        val pssh = song.extra[AppleWidevineDrmCallback.EXTRA_DRM_PSSH].orEmpty()
+        val adamId = song.extra[AppleWidevineDrmCallback.EXTRA_DRM_ADAM_ID].orEmpty().ifBlank { song.id }
+        val introUrl = song.extra[AppleWidevineDrmCallback.EXTRA_DRM_INTRO_URL].orEmpty()
+        val startupPssh = if (introUrl.isNotBlank()) AppleHlsManifest.defaultWidevineKeyUri() else pssh
+        if (adamId.isNotBlank() && startupPssh.isNotBlank() && AppleWidevineDrmCallback.hasMediaUserToken(cookieFor("apple"))) {
+            ApplePlaybackPreloader.preacquireDrm(song.key, adamId, startupPssh)
+        }
+        val firstPlaylistUri = introUrl.ifBlank { song.url }
+        if (!firstPlaylistUri.startsWith("file:", ignoreCase = true)) return
+        val playlistBody = withContext(Dispatchers.IO) {
+            runCatching { File(java.net.URI(firstPlaylistUri)).readText() }.getOrNull()
+        }?.takeIf { it.isNotBlank() } ?: return
+        ApplePlaybackPreloader.prebufferFirstSegment(song.key, playlistBody)
+    }
+
+    /** 双 key Apple 整曲起播后，趁前奏 15~30s 提前预授权正片轮换 key，确保两段拼接无缝衔接。 */
+    private fun preacquireCurrentMainKeyIfDualKey(song: Song) {
+        if (song.extra[AppleWidevineDrmCallback.EXTRA_DRM_SCHEME] != AppleWidevineDrmCallback.DRM_SCHEME_WIDEVINE) return
+        val introUrl = song.extra[AppleWidevineDrmCallback.EXTRA_DRM_INTRO_URL].orEmpty()
+        if (introUrl.isBlank()) return
+        val mainPssh = song.extra[AppleWidevineDrmCallback.EXTRA_DRM_PSSH].orEmpty()
+        val adamId = song.extra[AppleWidevineDrmCallback.EXTRA_DRM_ADAM_ID].orEmpty().ifBlank { song.id }
+        if (adamId.isNotBlank() && mainPssh.isNotBlank() && AppleWidevineDrmCallback.hasMediaUserToken(cookieFor("apple"))) {
+            ApplePlaybackPreloader.preacquireDrm(song.key, adamId, mainPssh)
+        }
+    }
+
+    /**
+     * 交叉淡化专属的离线节拍分析与歌词预取；普通队列的地址、DRM 与首段预备已统一由
+     * [queuePrefetcher] 接管，不再受 `crossfadeEnabled` 限制。
+     */
+    private fun maybePrefetchNextForCrossfade(player: Player, position: Long, duration: Long) {
+        if (player.repeatMode == Player.REPEAT_MODE_ONE) return
+        if (duration == C.TIME_UNSET || duration <= 0) return
+        if (duration - position <= 0) return
+        val queue = base.value.queue
+        val nextIndex = player.nextMediaItemIndex
+        // 若下一首尚未解析（例如此前失败过了退避期），顺手触发统一队列预取器补位
+        if (nextIndex != C.INDEX_UNSET && nextIndex != player.currentMediaItemIndex) {
+            val nextSong = queue.getOrNull(nextIndex)
+            if (nextSong != null && nextSong.url.isBlank()) {
+                scheduleQueuePrefetch(player)
+            }
+        }
+        if (!settingsState.value.crossfadeEnabled) return
+        // 「不过渡」不用挑接法，节拍分析省掉；歌词照样提前准备
+        val analyzing = settingsState.value.crossfadeMode != com.github.mytv.music.data.CrossfadeMode.None.name
+        val analyzeNow = analyzing && shouldAnalyzeForAutomix(position, duration)
+        // 当前和下一首都到接歌前再分析，避免起播时两首同时整曲下载、解码抢缓冲资源。
+        val current = queue.getOrNull(player.currentMediaItemIndex)
+        if (analyzeNow && current != null && current.url.isNotBlank() && current.key != analysisCurrentRequested) {
+            analysisCurrentRequested = current.key
+            app.automixAnalyzer.request(current)
+        }
+        if (nextIndex == C.INDEX_UNSET || nextIndex == player.currentMediaItemIndex) return
+        val song = queue.getOrNull(nextIndex) ?: return
+        if (song.url.isNotBlank()) {
+            // 地址已就绪时，进入分析窗口就直接请求；歌词仍提前缓存。
+            if (analyzeNow && analysisRequested != song.key) {
+                analysisRequested = song.key
+                app.automixAnalyzer.request(song)
+            }
+            // 换页点比淡完早：下一首的歌词得先在缓存里
+            prefetchLyrics(song)
         }
     }
 
@@ -9956,12 +10160,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
      */
     private fun invalidateResolvedStreams() {
         // 在途预取也是按旧网络/旧档取流：取消并换一代，晚到的结果不能写回；重置后下一轮按新档重新预取
-        prefetchRevision.invalidate()
-        prefetchJob?.cancel()
-        prefetchJob = null
-        prefetchIndex = -1
-        prefetchKey = ""
-        prefetchAt = 0L
+        queuePrefetcher.invalidate(clearPreloads = true)
+        visibleListWarmer.cancel()
         resolver.clearCache()
         val currentIndex = controller?.currentMediaItemIndex
             ?: base.value.queue.indexOfFirst { it.key == base.value.current?.key }
@@ -10553,6 +10753,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     fun logout(providerId: String = settingsState.value.provider) = viewModelScope.launch {
         app.repository.onLogout(providerId)
         resolver.clearCache()
+        if (providerId == "apple") {
+            visibleListWarmer.cancel()
+            queuePrefetcher.invalidate(clearPreloads = true)
+            ApplePlaybackPreloader.clearAll()
+        }
         searchEngine.clearCache()
         app.settings.cookie(providerId, "")
         app.sync.onLocalChange()
@@ -11410,6 +11615,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         superLyric?.destroy()
         flymeLyrics.detach()
         progressJob?.cancel()
+        queuePrefetcher.invalidate(clearPreloads = true)
+        visibleListWarmer.cancel()
         aggregateSearchJob?.cancel()
         collectionSearchJob?.cancel()
         searchSuggestJob?.cancel()

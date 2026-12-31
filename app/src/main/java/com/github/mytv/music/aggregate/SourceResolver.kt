@@ -5,15 +5,31 @@ import com.github.mytv.music.data.MusicRepository
 import com.github.mytv.music.data.Song
 import com.github.mytv.music.data.local.LOCAL_SOURCE
 import com.github.mytv.music.data.lx.LxPlatform
+import com.github.mytv.music.data.native.AppleHlsManifest
 import com.github.mytv.music.data.native.AudioQuality
+import com.github.mytv.music.data.native.PlayableStream
+import com.github.mytv.music.playback.ApplePlaybackPreloader
+import com.github.mytv.music.playback.AppleWidevineDrmCallback
+import com.github.mytv.music.playback.PlaybackLatencyTracer
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.net.URI
 import java.util.LinkedHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.ContinuationInterceptor
 
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class SourceResolver(
     private val repository: MusicRepository,
     private val cookies: () -> Map<String, String>,
@@ -21,6 +37,8 @@ class SourceResolver(
     private val workDir: () -> File,
     /** 播放音质偏好；换源解析和播放取流都要按它取，选了无损就不能偷偷给 128k。 */
     private val quality: () -> AudioQuality = { AudioQuality.Auto },
+    /** 时钟可注入，供单测验证分平台 TTL，生产默认墙钟。 */
+    private val clock: () -> Long = System::currentTimeMillis,
 ) {
     private data class CachedUrl(
         val url: String,
@@ -35,13 +53,44 @@ class SourceResolver(
         val generation: Long = 0,
         /** 洛雪实际命中的歌曲可能与列表展示用的锚点歌曲不同。 */
         val song: Song? = null,
+        /** 是否由可见列表轻量预备写入（命中时跳过取流，并立即在 t=0 触发 DRM 预授权）。 */
+        val prewarmed: Boolean = false,
     )
 
     private data class CachedFailure(val at: Long, val generation: Long)
 
-    private val urlCache = object : LinkedHashMap<String, CachedUrl>(32, 0.75f, true) {}
-    private val negativeCache = object : LinkedHashMap<String, CachedFailure>(32, 0.75f, true) {}
+    private data class InFlightKey(
+        val cacheKey: String,
+        val qualityId: String,
+        val generation: Long,
+    )
+
+    private sealed class FetchOutcome {
+        data class Success(val cached: CachedUrl) : FetchOutcome()
+        data class Failure(val reason: String) : FetchOutcome()
+    }
+
+    private class InFlightEntry(
+        val deferred: CompletableDeferred<FetchOutcome>,
+        val job: Job,
+        val waiters: AtomicInteger = AtomicInteger(0),
+    )
+
+    private val urlCache = object : LinkedHashMap<String, CachedUrl>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedUrl>?): Boolean =
+            size > MAX_URL_CACHE_ENTRIES
+    }
+    private val negativeCache = object : LinkedHashMap<String, CachedFailure>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedFailure>?): Boolean =
+            size > MAX_NEGATIVE_CACHE_ENTRIES
+    }
+    private val inFlight = LinkedHashMap<InFlightKey, InFlightEntry>()
+    private val inFlightScope = CoroutineScope(SupervisorJob())
     private val lock = Any()
+    /** `clearCache` 递增代次：清空前已发出的在途请求完成后不再把脏数据写回缓存。 */
+    private var cacheEpoch = 0L
+    /** 单条 `invalidate` 的在途屏蔽表：作废前已在飞的同键请求完成后不得写回。 */
+    private val invalidatedFlights = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<CompletableDeferred<FetchOutcome>, Boolean>())
 
     fun buildPolicy(track: CanonicalTrack, pinnedProvider: String? = null): SourcePolicy {
         val current = settings()
@@ -163,7 +212,10 @@ class SourceResolver(
         // 「按顺序」「首选平台」顺序敏感：第一个能响的就用，提前返回也最快
         for (source in ordered) {
             when (val probe = probeSource(track, source, policy, explicitProvider, cookieMap, customGeneration, customSongs)) {
-                is Probe.Ready -> return Resolution.Ready(probe.source, probe.url, probe.preview, probe.resolvedAt)
+                is Probe.Ready -> {
+                    onWinnerReady(probe, cookieMap)
+                    return Resolution.Ready(probe.source, probe.url, probe.preview, probe.resolvedAt)
+                }
                 is Probe.Skipped -> attempts += Attempt(source, probe.reason)
             }
         }
@@ -220,7 +272,10 @@ class SourceResolver(
         // 码率相同看匹配度，还相同就沿用候选顺序——并发前的排列顺序就是排好的顺序
         val best = ready.firstOrNull { it.source.providerId == explicitProvider }
             ?: ready.maxWithOrNull(compareBy({ it.source.song.bitrate }, { it.source.matchScore }))
-        best?.let { Resolution.Ready(it.source, it.url, it.preview, it.resolvedAt) }
+        best?.let {
+            onWinnerReady(it, cookieMap)
+            Resolution.Ready(it.source, it.url, it.preview, it.resolvedAt)
+        }
             ?: Resolution.None(attempts, deepLink)
     }
 
@@ -231,6 +286,8 @@ class SourceResolver(
             val url: String,
             val preview: Boolean,
             val resolvedAt: Long,
+            val fromCacheHit: Boolean = false,
+            val prewarmed: Boolean = false,
         ) : Probe()
 
         data class Skipped(val reason: String) : Probe()
@@ -259,20 +316,20 @@ class SourceResolver(
             return Probe.Skipped("仅提供试听")
         }
 
-        val now = System.currentTimeMillis()
+        val now = clock()
         val cacheKey = source.resolutionKey.ifBlank { source.song.key }
-        val cached = synchronized(lock) { urlCache[cacheKey] }
-        // 换过音质偏好就不能复用旧地址：用户选了无损，缓存里那条 128k 必须作废
         val qualityId = quality().id
-        if (cached != null && cached.quality == qualityId && cached.generation == customGeneration && now - cached.at < URL_TTL_MS) {
-            // 汽水这类取流后才知道是试听的源，缓存里带着试听标记：同样受「允许试听」约束
-            if (cached.preview && !policy.allowPreview && !explicit) {
-                AppLog.d("SourceResolver", "跳过试听《${track.title}》：${source.providerName}（缓存）")
-                return Probe.Skipped("仅提供试听")
-            }
-            val cachedSource = source.copy(song = if (custom) cached.song ?: source.song else source.song, isPreview = cached.preview)
-                .withQuality(cached.ext, cached.bitrate, cached.extra, cached.actualQuality)
-            return Probe.Ready(cachedSource, cached.url, cached.preview, cached.at)
+        val ttlMs = urlTtlMs(source.providerId)
+        val cached = synchronized(lock) { urlCache[cacheKey] }
+        // 换过音质偏好就不能复用旧地址：用户选了无损，缓存里那条 128k 必须作废；
+        // Apple 本地重写清单文件如果被系统清缓存，也必须作废重取。
+        if (cached != null &&
+            cached.quality == qualityId &&
+            cached.generation == customGeneration &&
+            now - cached.at < ttlMs &&
+            localArtifactsValid(source.providerId, cached)
+        ) {
+            return cachedToProbe(track, source, cached, policy, explicit, custom)
         }
         if (cached != null) synchronized(lock) { urlCache.remove(cacheKey) }
 
@@ -283,22 +340,120 @@ class SourceResolver(
             return Probe.Skipped("近期解析失败")
         }
 
+        // 在途请求合并（SingleFlight）：后台预解析跑到一半时前台点中同一首歌，直接复用在途任务，
+        // 不重发整套网络链路；只有所有等待者都取消时才真正取消底层请求。
+        val flightKey = InFlightKey(cacheKey, qualityId, customGeneration)
+        val dispatcher = currentCoroutineContext()[ContinuationInterceptor] ?: Dispatchers.IO
+        val entry = obtainInFlight(flightKey, dispatcher) { myDeferred, epoch ->
+            fetchAndCacheStream(
+                track = track,
+                source = source,
+                cacheKey = cacheKey,
+                cookie = cookie,
+                custom = custom,
+                qualityPreference = quality(),
+                qualityId = qualityId,
+                customGeneration = customGeneration,
+                customSongs = customSongs,
+                expectedEpoch = epoch,
+                flightDeferred = myDeferred,
+            )
+        }
+        val outcome = try {
+            entry.deferred.await()
+        } finally {
+            releaseInFlightWaiter(flightKey, entry)
+        }
+        return when (outcome) {
+            is FetchOutcome.Failure -> Probe.Skipped(outcome.reason)
+            is FetchOutcome.Success -> cachedToProbe(
+                track = track,
+                source = source,
+                cached = outcome.cached,
+                policy = policy,
+                explicit = explicit,
+                custom = custom,
+                fromCacheHit = false,
+            )
+        }
+    }
+
+    private fun obtainInFlight(
+        key: InFlightKey,
+        dispatcher: ContinuationInterceptor,
+        block: suspend (CompletableDeferred<FetchOutcome>, Long) -> FetchOutcome,
+    ): InFlightEntry = synchronized(lock) {
+        val existing = inFlight[key]
+        if (existing != null && !existing.deferred.isCancelled && existing.job.isActive) {
+            existing.waiters.incrementAndGet()
+            return@synchronized existing
+        }
+        val epoch = cacheEpoch
+        val deferred = CompletableDeferred<FetchOutcome>()
+        val job = inFlightScope.launch(dispatcher) {
+            try {
+                val result = block(deferred, epoch)
+                deferred.complete(result)
+            } catch (e: CancellationException) {
+                deferred.cancel(e)
+                throw e
+            } catch (e: Throwable) {
+                deferred.complete(FetchOutcome.Failure(e.message ?: "没有返回播放地址"))
+            } finally {
+                synchronized(lock) {
+                    if (inFlight[key]?.deferred === deferred) inFlight.remove(key)
+                    invalidatedFlights.remove(deferred)
+                }
+            }
+        }
+        val created = InFlightEntry(deferred, job, AtomicInteger(1))
+        inFlight[key] = created
+        created
+    }
+
+    private fun releaseInFlightWaiter(key: InFlightKey, entry: InFlightEntry) {
+        // 计数递减、移除与取消判定全部放在同一把锁内，防止新加入的前台等待者被退出的后台误杀
+        val shouldCancel = synchronized(lock) {
+            val remaining = entry.waiters.decrementAndGet()
+            if (remaining <= 0 && !entry.deferred.isCompleted) {
+                if (inFlight[key] === entry) inFlight.remove(key)
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldCancel) entry.job.cancel()
+    }
+
+    private suspend fun fetchAndCacheStream(
+        track: CanonicalTrack,
+        source: TrackSource,
+        cacheKey: String,
+        cookie: String,
+        custom: Boolean,
+        qualityPreference: AudioQuality,
+        qualityId: String,
+        customGeneration: Long,
+        customSongs: Lazy<List<Song>>,
+        expectedEpoch: Long,
+        flightDeferred: CompletableDeferred<FetchOutcome>,
+    ): FetchOutcome {
         var failure: Throwable? = null
         var resolvedSong = source.song
         var fellBackToAuto = false
         var stream = runCatching {
             if (custom) {
-                val result = repository.playableLxStream(customSongs.value, quality())
+                val result = repository.playableLxStream(customSongs.value, qualityPreference)
                 resolvedSong = result?.song ?: source.song
                 result?.stream
             } else {
-                repository.playableStream(source.song, cookie, workDir(), quality())
+                repository.playableStream(source.song, cookie, workDir(), qualityPreference)
             }
         }.onFailure {
             if (it is CancellationException) throw it
             failure = it
         }.getOrNull()
-        if (stream?.url.isNullOrBlank() && quality() != AudioQuality.Auto) {
+        if (stream?.url.isNullOrBlank() && qualityPreference != AudioQuality.Auto) {
             // 用户锁了音质而这个平台给不了（没上架无损、账号没会员）：退回自动档再取一次，
             // 宁可降档也要让这首歌响，不能因为一个音质偏好就整首播不出来。
             fellBackToAuto = true
@@ -322,13 +477,15 @@ class SourceResolver(
                 AppLog.w("SourceResolver", "洛雪取流失败《${track.title}》：${reason.take(300)}")
             }
             synchronized(lock) {
-                negativeCache[cacheKey] = CachedFailure(System.currentTimeMillis(), customGeneration)
+                if (cacheEpoch == expectedEpoch && flightDeferred !in invalidatedFlights) {
+                    negativeCache[cacheKey] = CachedFailure(clock(), customGeneration)
+                }
             }
             val reason = failure?.message
                 ?.takeIf { source.providerId == "soda" && it.contains("签名器") }
                 ?.substringBefore("\n")
                 ?: "没有返回播放地址"
-            return Probe.Skipped(reason)
+            return FetchOutcome.Failure(reason)
         }
         val fromCustom = custom || stream?.extra?.containsKey("lx_source") == true
         val preview = if (fromCustom) stream?.preview == true else {
@@ -347,31 +504,168 @@ class SourceResolver(
             stream?.extra.orEmpty(),
             stream?.level.orEmpty().ifBlank { actualQuality?.id.orEmpty() },
         )
+        val cached = CachedUrl(
+            url = url,
+            preview = preview,
+            at = clock(),
+            ext = resolvedSource.song.ext,
+            bitrate = resolvedSource.song.bitrate,
+            extra = stream?.extra.orEmpty(),
+            quality = cachedQuality,
+            actualQuality = resolvedSource.actualQuality,
+            generation = customGeneration,
+            song = resolvedSong,
+            prewarmed = false,
+        )
         synchronized(lock) {
-            urlCache[cacheKey] = CachedUrl(
-                url = url,
-                preview = preview,
-                at = System.currentTimeMillis(),
-                ext = resolvedSource.song.ext,
-                bitrate = resolvedSource.song.bitrate,
-                extra = stream?.extra.orEmpty(),
-                quality = cachedQuality,
-                actualQuality = resolvedSource.actualQuality,
-                generation = customGeneration,
-                song = resolvedSong,
-            )
-        }
-        // 地址拿到了但只是片段，而设置里不允许试听：当没有可用地址，继续试下一个平台；
-        // 缓存里留着这份试听地址，用户打开「允许试听」后可以直接复用
-        if (preview && !policy.allowPreview && !explicit) {
-            AppLog.d("SourceResolver", "跳过试听《${track.title}》：${source.providerName}")
-            return Probe.Skipped("仅提供试听")
+            // 若在途期间发生了 clearCache / invalidate，丢弃陈旧写回，避免旧账号或旧网络地址污染缓存
+            if (cacheEpoch == expectedEpoch && flightDeferred !in invalidatedFlights) {
+                urlCache[cacheKey] = cached
+            }
         }
         if (custom) {
             AppLog.d("SourceResolver", "洛雪取流成功《${track.title}》：${stream?.extra?.get("lx_source").orEmpty()}")
         }
-        return Probe.Ready(resolvedSource, url, preview, System.currentTimeMillis())
+        return FetchOutcome.Success(cached)
     }
+
+    private fun cachedToProbe(
+        track: CanonicalTrack,
+        source: TrackSource,
+        cached: CachedUrl,
+        policy: SourcePolicy,
+        explicit: Boolean,
+        custom: Boolean,
+        fromCacheHit: Boolean = true,
+    ): Probe {
+        // 汽水这类取流后才知道是试听的源，缓存里带着试听标记：同样受「允许试听」约束
+        if (cached.preview && !policy.allowPreview && !explicit) {
+            AppLog.d("SourceResolver", "跳过试听《${track.title}》：${source.providerName}${if (fromCacheHit) "（缓存）" else ""}")
+            return Probe.Skipped("仅提供试听")
+        }
+        val resolvedSource = source.copy(
+            song = if (custom) cached.song ?: source.song else source.song,
+            isPreview = cached.preview,
+        ).withQuality(cached.ext, cached.bitrate, cached.extra, cached.actualQuality)
+        return Probe.Ready(
+            source = resolvedSource,
+            url = cached.url,
+            preview = cached.preview,
+            resolvedAt = cached.at,
+            fromCacheHit = fromCacheHit,
+            prewarmed = cached.prewarmed,
+        )
+    }
+
+    /**
+     * 仅在最终胜出候选确认为 Apple 缓存命中时执行副作用（计时与 t=0 DRM 预授权）：
+     * 多源「按音质」并发竞速里若 Apple 输给更高码率平台，绝不发多余 Widevine 授权或污染计时。
+     */
+    private fun onWinnerReady(probe: Probe.Ready, cookieMap: Map<String, String>) {
+        if (!probe.fromCacheHit || probe.source.providerId != APPLE_PROVIDER_ID) return
+        val song = probe.source.song
+        PlaybackLatencyTracer.markResolveDone(
+            songKey = song.key,
+            path = if (probe.prewarmed) "list_prepped" else "url_cache",
+            cacheHit = true,
+        )
+        val cookie = cookieMap[APPLE_PROVIDER_ID].orEmpty()
+        if (AppleWidevineDrmCallback.hasMediaUserToken(cookie)) {
+            val pssh = song.extra[AppleWidevineDrmCallback.EXTRA_DRM_PSSH].orEmpty()
+            val adamId = song.extra[AppleWidevineDrmCallback.EXTRA_DRM_ADAM_ID].orEmpty().ifBlank { song.id }
+            val introUrl = song.extra[AppleWidevineDrmCallback.EXTRA_DRM_INTRO_URL].orEmpty()
+            val startupPssh = if (introUrl.isNotBlank()) AppleHlsManifest.defaultWidevineKeyUri() else pssh
+            if (adamId.isNotBlank() && startupPssh.isNotBlank()) {
+                ApplePlaybackPreloader.preacquireDrm(song.key, adamId, startupPssh)
+            }
+        }
+    }
+
+    /** 校验 Apple 本地重写清单及其引用的本地 init.mp4 文件仍存在，避免系统清理 cacheDir 后返回死链。 */
+    private fun localArtifactsValid(providerId: String, cached: CachedUrl): Boolean {
+        if (providerId != APPLE_PROVIDER_ID) return true
+        if (!fileUriExists(cached.url)) return false
+        val intro = cached.extra[AppleWidevineDrmCallback.EXTRA_DRM_INTRO_URL].orEmpty()
+        if (intro.isNotBlank() && !fileUriExists(intro)) return false
+        // 同时校验清单内 #EXT-X-MAP 指向的本地 init.mp4 是否完好
+        if (cached.url.startsWith("file:", ignoreCase = true)) {
+            val mainFile = runCatching { File(URI(cached.url)) }.getOrNull() ?: return false
+            val mapUri = runCatching {
+                mainFile.useLines { lines ->
+                    lines.firstOrNull { it.startsWith("#EXT-X-MAP") }
+                        ?.let { EXT_X_MAP_URI.find(it)?.groupValues?.getOrNull(1) }
+                }
+            }.getOrNull()
+            if (mapUri != null && mapUri.startsWith("file:", ignoreCase = true) && !fileUriExists(mapUri)) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private fun fileUriExists(uri: String): Boolean {
+        // File.toURI() 生成 `file:/...`，android.net.Uri.fromFile 生成 `file:///...`，两者都以 `file:` 开头
+        if (!uri.startsWith("file:", ignoreCase = true)) return true
+        val file = runCatching { File(URI(uri)) }.getOrNull() ?: return false
+        return file.exists() && file.length() > 0L
+    }
+
+    /** 供可见列表轻量预备检查该来源是否已在有效缓存内。 */
+    fun isCached(source: TrackSource): Boolean {
+        val now = clock()
+        val cacheKey = source.resolutionKey.ifBlank { source.song.key }
+        val qualityId = quality().id
+        val generation = repository.customSourceGeneration()
+        val ttlMs = urlTtlMs(source.providerId)
+        val cached = synchronized(lock) { urlCache[cacheKey] } ?: return false
+        return cached.quality == qualityId &&
+            cached.generation == generation &&
+            now - cached.at < ttlMs &&
+            localArtifactsValid(source.providerId, cached)
+    }
+
+    /** 供可见列表轻量预备回填静态清单缓存；绝不覆盖已有有效缓存，且受音质/代次约束。 */
+    fun seedCachedStream(source: TrackSource, stream: PlayableStream) {
+        if (stream.url.isBlank() || stream.preview) return
+        val cacheKey = source.resolutionKey.ifBlank { source.song.key }
+        val qualityId = quality().id
+        if (qualityId != AudioQuality.Auto.id) return
+        val generation = repository.customSourceGeneration()
+        val resolvedSource = source.withQuality(
+            stream.ext,
+            stream.bitrate,
+            stream.extra,
+            stream.level,
+        )
+        val now = clock()
+        synchronized(lock) {
+            val existing = urlCache[cacheKey]
+            if (existing != null &&
+                existing.quality == qualityId &&
+                existing.generation == generation &&
+                now - existing.at < urlTtlMs(source.providerId) &&
+                localArtifactsValid(source.providerId, existing)
+            ) {
+                return
+            }
+            urlCache[cacheKey] = CachedUrl(
+                url = stream.url,
+                preview = false,
+                at = now,
+                ext = resolvedSource.song.ext,
+                bitrate = resolvedSource.song.bitrate,
+                extra = stream.extra,
+                quality = qualityId,
+                actualQuality = resolvedSource.actualQuality,
+                generation = generation,
+                song = resolvedSource.song,
+                prewarmed = true,
+            )
+        }
+    }
+
+    private fun urlTtlMs(providerId: String): Long =
+        if (providerId == APPLE_PROVIDER_ID) APPLE_URL_TTL_MS else URL_TTL_MS
 
     private fun TrackSource.withQuality(
         ext: String,
@@ -396,20 +690,37 @@ class SourceResolver(
         synchronized(lock) {
             urlCache.remove(cacheKey)
             negativeCache.remove(cacheKey)
+            val iterator = inFlight.entries.iterator()
+            while (iterator.hasNext()) {
+                val entry = iterator.next()
+                if (entry.key.cacheKey == cacheKey) {
+                    invalidatedFlights += entry.value.deferred
+                    iterator.remove()
+                }
+            }
         }
     }
 
     fun clearCache() {
         synchronized(lock) {
+            cacheEpoch++
             urlCache.clear()
             negativeCache.clear()
+            inFlight.values.forEach { invalidatedFlights += it.deferred }
+            inFlight.clear()
         }
     }
 
     private companion object {
+        const val APPLE_PROVIDER_ID = "apple"
+        val EXT_X_MAP_URI = Regex("""URI="([^"]+)"""")
         const val URL_TTL_MS = 3 * 60_000L
+        /** Apple 整曲清单地址为内容寻址静态资产，长 TTL 确保切回「上一首」和列表预备稳定命中。 */
+        const val APPLE_URL_TTL_MS = 30 * 60_000L
         const val NEGATIVE_TTL_MS = 10 * 60_000L
         const val CUSTOM_NEGATIVE_TTL_MS = 60_000L
+        const val MAX_URL_CACHE_ENTRIES = 256
+        const val MAX_NEGATIVE_CACHE_ENTRIES = 128
 
         /** 「按音质」时原生已有可播地址，洛雪脚本从起跑算最多再等这么久；正常脚本几秒就回。 */
         const val CUSTOM_QUALITY_WAIT_MS = 5_000L

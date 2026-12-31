@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -65,6 +66,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -471,6 +474,7 @@ private fun PhoneCollection(
         label = "collectionBar",
     )
     val songKeys = remember(collection.songs) { distinctKeys(collection.songs) { it.key } }
+    ObserveVisibleAppleSongs(shownState, collection.songs, songKeys, actions::onVisibleAppleSongs)
     LaunchedEffect(state.locateRequestId, collection.songs, searchQuery) {
         val target = state.locateSongKey
         if (target.isBlank()) return@LaunchedEffect
@@ -643,6 +647,7 @@ private fun TwoPaneCollection(
     val shownState = rememberSearchListState(searchQuery, listState)
     val searchFocus = rememberSearchFocus(searchOpen)
     val songKeys = remember(collection.songs) { distinctKeys(collection.songs) { it.key } }
+    ObserveVisibleAppleSongs(shownState, collection.songs, songKeys, actions::onVisibleAppleSongs)
     LaunchedEffect(state.locateRequestId, collection.songs, searchQuery) {
         val target = state.locateSongKey
         if (target.isBlank()) return@LaunchedEffect
@@ -919,6 +924,38 @@ private fun CollectionTitle(collection: CollectionUiState, large: Boolean) {
         style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
+}
+
+/** 列表滚动停稳后上报屏幕内可见的 Apple 曲目，驱动超轻量清单/init 预备（0 音频 0 DRM）。 */
+@Composable
+private fun ObserveVisibleAppleSongs(
+    listState: LazyListState,
+    songs: List<Song>,
+    songKeys: List<String>,
+    onVisible: (List<Song>) -> Unit,
+) {
+    val hasApple = remember(songs) { songs.any { it.source == "apple" } }
+    if (!hasApple) return
+    val currentSongs by rememberUpdatedState(songs)
+    val currentKeys by rememberUpdatedState(songKeys)
+    val currentOnVisible by rememberUpdatedState(onVisible)
+    LaunchedEffect(listState) {
+        snapshotFlow {
+            if (listState.isScrollInProgress) return@snapshotFlow emptyList<String>()
+            listState.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? String }
+        }
+            .distinctUntilChanged()
+            .collect { visibleKeys ->
+                if (visibleKeys.isEmpty()) return@collect
+                val songsNow = currentSongs
+                val keysNow = currentKeys
+                val byKey = HashMap<String, Song>(keysNow.size)
+                val limit = minOf(songsNow.size, keysNow.size)
+                for (i in 0 until limit) byKey[keysNow[i]] = songsNow[i]
+                val visible = visibleKeys.mapNotNull(byKey::get)
+                if (visible.isNotEmpty()) currentOnVisible(visible)
+            }
+    }
 }
 
 /** 曲目区：骨架 → 失败 / 空 → 分段列表；有歌但部分失败时在列表上方提示。多选时行点击变成勾选。 */
