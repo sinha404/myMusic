@@ -1,0 +1,60 @@
+name: Trial Apple Perf Debug APK
+
+on:
+  push:
+    branches: [build/apple-perf-trial-apk]
+  workflow_dispatch:
+
+jobs:
+  test-and-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 21 }
+      - name: Install Android SDK packages
+        run: |
+          SDKMANAGER="${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmdline-tools" -name sdkmanager -type f | head -1)
+          fi
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platforms;android-37.0" "build-tools;37.0.0" "ndk;27.0.12077973" "cmake;3.22.1"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Run Apple playback latency benchmark and component tests
+        run: |
+          chmod +x ./gradlew
+          ./gradlew :app:testFullDebugUnitTest \
+            --tests "com.github.mytv.music.playback.ApplePlaybackLatencyBenchmarkTest" \
+            --tests "com.github.mytv.music.playback.ApplePlaybackPerfComponentsTest" \
+            --tests "com.github.mytv.music.playback.ApplePlaybackConnectionTest" \
+            --info --no-daemon --max-workers=1 -Porg.gradle.jvmargs=-Xmx3g -Pkotlin.compiler.execution.strategy=in-process
+      - name: Run full unit test suite
+        run: |
+          ./gradlew :app:testFullDebugUnitTest --no-daemon --max-workers=1 -Porg.gradle.jvmargs=-Xmx3g -Pkotlin.compiler.execution.strategy=in-process
+      - name: Print total executed test count
+        run: |
+          python3 - <<'PY'
+          import glob, xml.etree.ElementTree as ET
+          total = failed = errors = skipped = 0
+          for p in glob.glob("app/build/test-results/testFullDebugUnitTest/TEST-*.xml"):
+              root = ET.parse(p).getroot()
+              total += int(root.attrib.get("tests", 0))
+              failed += int(root.attrib.get("failures", 0))
+              errors += int(root.attrib.get("errors", 0))
+              skipped += int(root.attrib.get("skipped", 0))
+          print(f"TOTAL_UNIT_TESTS={total} FAILED={failed} ERRORS={errors} SKIPPED={skipped}")
+          PY
+      - name: Build side-by-side trial Debug APKs
+        run: ./gradlew :app:assembleFullDebug :app:assembleSplitDebug --no-daemon --max-workers=1 -Porg.gradle.jvmargs=-Xmx3g -Pkotlin.compiler.execution.strategy=in-process
+      - name: Collect trial APKs
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/full/debug/*.apk dist/myMusic-apple-perf-universal-debug.apk
+          cp app/build/outputs/apk/split/debug/*arm64-v8a*.apk dist/myMusic-apple-perf-arm64-v8a-debug.apk
+          ls -lh dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: myMusic-apple-perf-v2-trial-apk
+          path: dist/*.apk
+          if-no-files-found: error
